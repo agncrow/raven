@@ -1,0 +1,7 @@
+view agent·trace·runs_view (agent/trace.co)
+  composed on: page /runs
+  reads: agent·trace·runs
+  always:
+    stack[gap = 's']
+      h2[] 'Runs'
+      table[action 'Open' → agent·trace·open_run, hide = ['id'], key = 'id', page = 20] agent·trace·runs

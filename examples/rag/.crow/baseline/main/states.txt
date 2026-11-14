@@ -1,5 +1,5 @@
-states / (chat_page_render)
-  facts: chat_page_question ∈ {'', *}
-  first: chat_page_question = ''
-  button 'Ask' → chat_page_ask_model: always
-  field 'Question' binds chat_page_question: always
+states / (chat·page·render)
+  facts: chat·page·question ∈ {'', *}
+  first: chat·page·question = ''
+  button 'Ask' → chat·page·ask_model: always
+  field 'Question' binds chat·page·question: always

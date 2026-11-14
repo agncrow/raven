@@ -1,0 +1,7 @@
+reach crow_modules/llm/main.co
+  files: exists, ls, read
+  network: recv, request, send
+  db.read: connect, query
+  db.write: query
+  clock: now
+  process: env

@@ -1,0 +1,5 @@
+fact chat·page·question (chat/page.co)
+  type: str
+  written by: chat·page·ask_model
+  bound by: chat·page·render
+  read by: chat·page·ask_model, chat·page·render

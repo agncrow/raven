@@ -1,4 +1,4 @@
-layout / (agent_chat_render)
+layout / (agent·chat·render)
   always:
     1280: 573 high
     390: 573 high

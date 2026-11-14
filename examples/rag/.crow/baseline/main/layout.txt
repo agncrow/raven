@@ -1,4 +1,4 @@
-layout / (chat_page_render)
+layout / (chat·page·render)
   always:
     1280: 784 high
     390: 784 high

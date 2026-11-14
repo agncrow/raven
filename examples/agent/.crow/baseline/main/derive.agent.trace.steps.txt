@@ -1,0 +1,4 @@
+derive agent·trace·steps (agent/trace.co)
+  reads: agent·trace·run_id
+  tables: steps
+  read by: agent·chat·render, agent·trace·render, agent·trace·steps_view

@@ -1,0 +1,9 @@
+view agent·chat·answer_view (agent/chat.co)
+  composed on: page /
+  reads: agent·chat·answer, agent·chat·called
+  when (len[agent·chat·answer] eq 0):
+    p[color = 'muted'] 'ask about an order: its status, a customer's orders, a refund'
+  when (not (len[agent·chat·answer] eq 0)):
+    stack[gap = 's']
+      p[] agent·chat·answer
+      p[color = 'muted', size = 's'] 'tools called: `agent·chat·called`'

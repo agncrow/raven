@@ -1,0 +1,5 @@
+handler agent·trace·open_run (agent/trace.co)
+  inputs: $1
+  wired: agent·trace·runs_view table action 'Open'
+  always:
+    agent·trace·run_id := $1

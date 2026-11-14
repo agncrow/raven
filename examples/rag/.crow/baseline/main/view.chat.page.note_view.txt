@@ -1,4 +1,4 @@
-view chat_page_note_view (chat/page.co)
+view chat·page·note_view (chat/page.co)
   composed on: page /
   always:
     stack[gap = 's']

@@ -1,0 +1,10 @@
+view agent·trace·render (agent/trace.co)
+  composed on: page /runs
+  reads: agent·trace·run_id, agent·trace·runs, agent·trace·spent, agent·trace·steps
+  always:
+    stack[gap = 'l', pad = 'l']
+      h1[] 'Agent runs'
+      @agent·trace·charts_view[]
+      @agent·trace·runs_view[]
+      @agent·trace·steps_view[]
+      a[href = '/'] 'ask the agent'

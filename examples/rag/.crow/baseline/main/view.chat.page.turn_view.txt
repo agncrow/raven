@@ -1,4 +1,4 @@
-view chat_page_turn_view (chat/page.co)
+view chat·page·turn_view (chat/page.co)
   composed on: page /
   always:
     stack[gap = 'm']
@@ -8,4 +8,4 @@ view chat_page_turn_view (chat/page.co)
         summary[] 'the notes it read'
         stack[gap = 'm']
           for each[range[len[$1.found]]]
-            @chat_page_note_view[(each[range[len[$1.found]]] + 1), $1.found[each[range[len[$1.found]]]]]
+            @chat·page·note_view[(each[range[len[$1.found]]] + 1), $1.found[each[range[len[$1.found]]]]]

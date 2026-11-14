@@ -1,4 +1,4 @@
-scenario agent_chat_a_question_is_answered_and_traced (agent/chat.co)
+scenario agent·chat·a_question_is_answered_and_traced (agent/chat.co)
   ran to its end
   wrote:
     sqlite://agent.db CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, item TEXT NOT NULL, amount REAL NOT NULL, status TEXT NOT NULL)
@@ -22,6 +22,6 @@ scenario agent_chat_a_question_is_answered_and_traced (agent/chat.co)
     test:59: assertion failed
     test:62:  eq tool ok end
   changed:
-    agent_trace_run_id = 1
-    answer = Order 2 is a lamp for Bob, and it has been shipped.
-    called = agent_support_order_status
+    agent·trace·run_id = 1
+    answer = Order 2 is for a lamp by Bob, and it has been shipped.
+    called = order_status

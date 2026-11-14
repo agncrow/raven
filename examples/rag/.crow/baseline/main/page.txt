@@ -1,1 +1,1 @@
-page / → chat_page_render
+page / → chat·page·render

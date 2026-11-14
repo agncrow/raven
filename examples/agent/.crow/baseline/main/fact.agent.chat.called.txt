@@ -1,0 +1,4 @@
+fact agent·chat·called (agent/chat.co)
+  type: str
+  written by: agent·chat·ask_agent
+  read by: agent·chat·answer_view, agent·chat·render

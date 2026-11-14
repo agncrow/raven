@@ -1,0 +1,3 @@
+derive chat·page·embedded (chat/page.co)
+  reads: chat·page·chunks
+  read by: chat·page·ask_model

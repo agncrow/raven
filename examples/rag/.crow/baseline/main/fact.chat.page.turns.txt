@@ -1,0 +1,4 @@
+fact chat·page·turns (chat/page.co)
+  type: array[chat·page·Turn]
+  written by: chat·page·ask_model
+  read by: chat·page·ask_model, chat·page·render

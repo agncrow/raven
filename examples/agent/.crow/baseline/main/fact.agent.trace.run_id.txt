@@ -1,0 +1,4 @@
+fact agent·trace·run_id (agent/trace.co)
+  type: int
+  written by: agent·chat·ask_agent, agent·trace·open_run
+  read by: agent·chat·render, agent·trace·render, agent·trace·steps, agent·trace·steps_view

@@ -1,0 +1,4 @@
+derive chat·page·chunks (chat/page.co)
+  reads: nothing
+  tables: (files) (fresh 3600s)
+  read by: chat·page·ask_model, chat·page·embedded, chat·page·lexical

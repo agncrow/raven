@@ -1,0 +1,15 @@
+handler chat·page·ask_model (chat/page.co)
+  wired: chat·page·render button 'Ask'
+  when (len[trim[chat·page·question]] eq 0):
+    effect notice 'ask something'
+  when (not (len[trim[chat·page·question]] eq 0)) and (not v1.ok):
+    reads v1 = chat·retrieve·hybrid[chat·page·chunks, chat·page·embedded, chat·page·lexical, trim[chat·page·question], 3]
+    effect notice 'the embedder did not answer: `v1.reason`'
+  when (not (len[trim[chat·page·question]] eq 0)) and (not v2.ok) and v1.ok:
+    reads v1 = chat·retrieve·hybrid[chat·page·chunks, chat·page·embedded, chat·page·lexical, trim[chat·page·question], 3]
+    reads v2 = llm·chat[chat·page·model[], llm·ask[trim[chat·page·question]], chat·page·prompt_of[v1], [], 300, 1.0]
+    effect notice 'the model did not answer: `v2.reason`'
+  when (not (len[trim[chat·page·question]] eq 0)) and v1.ok and v2.ok:
+    reads v1 = chat·retrieve·hybrid[chat·page·chunks, chat·page·embedded, chat·page·lexical, trim[chat·page·question], 3]
+    reads v2 = llm·chat[chat·page·model[], llm·ask[trim[chat·page·question]], chat·page·prompt_of[v1], [], 300, 1.0]
+    chat·page·question := '' · chat·page·turns := push[chat·page·turns, chat·page·Turn[trim[chat·page·question], str[v2.text], v1]]

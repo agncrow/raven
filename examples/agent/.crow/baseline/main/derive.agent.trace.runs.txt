@@ -1,0 +1,4 @@
+derive agent·trace·runs (agent/trace.co)
+  reads: nothing
+  tables: runs
+  read by: agent·trace·render, agent·trace·runs_view

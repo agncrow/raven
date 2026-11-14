@@ -1,0 +1,12 @@
+view chat·page·render (chat/page.co)
+  composed on: page /
+  reads: chat·page·question, chat·page·turns
+  always:
+    stack[gap = 'l', pad = 'l']
+      h1[] 'Ask the notes'
+      stack[gap = 'l']
+        for each[chat·page·turns]
+          @chat·page·turn_view[each[chat·page·turns]]
+      row[align = 'end', gap = 'm']
+        field[binds chat·page·question, type = 'text'] 'Question'
+        button[class = 'primary', click → chat·page·ask_model] 'Ask'

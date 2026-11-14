@@ -1,0 +1,10 @@
+handler agent·chat·ask_agent (agent/chat.co)
+  wired: agent·chat·render button 'Ask'
+  when (len[trim[agent·chat·question]] eq 0):
+    effect notice 'ask something'
+  when (not (len[trim[agent·chat·question]] eq 0)) and (not v1.ok):
+    reads v1 = agent·support·run[trim[agent·chat·question]]
+    effect notice 'the agent stopped: `v1.reason`'
+  when (not (len[trim[agent·chat·question]] eq 0)) and v1.ok:
+    reads v1 = agent·support·run[trim[agent·chat·question]]
+    agent·chat·answer := v1.text · agent·chat·called := join[v1.tools, ', '] · agent·chat·question := '' · agent·trace·run_id := v1.id

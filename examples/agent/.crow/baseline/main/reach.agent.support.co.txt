@@ -1,6 +1,6 @@
 reach agent/support.co
   files: exists, ls, read
-  network: request
+  network: recv, request, send
   db.read: connect, query
   db.write: insert, query
   clock: now
