@@ -11,7 +11,7 @@ The short answer: yes. The fence holds in both modes and across
 processes. A killed worker's run is finished by another, and the calls the
 journal holds completed are not run again. The cost is the disk's: every
 write is a durable file, flushed twice. Two Magpie bugs stood in the way,
-both fixed on a Magpie branch (below): its HTTP door never answered a
+both fixed on Magpie's main (below): its HTTP door never answered a
 refused write, and every fenced write read the whole log. The limits are
 listed at the end.
 
@@ -119,14 +119,16 @@ own door test passed only because the lookup it expected to fail did
 fail, by timing out. Through the door, a worker that lost a race would
 have hung.
 
-The fix is on Magpie's branch `door-refusals`: each verb's answer is
-checked where it is made, and a refusal is answered with 400 and why. Its
-tests are the package's door test (a refused lookup, a missing log and a
-conflict, answered 400) and an over-the-wire check in tests/doors.py (each
-refusal answered within 10 s). The branch is not merged. Until it is,
-`tests/journal.py` (and so Raven's `./test.sh`) needs `MAGPIE` naming a
-checkout of it: against Magpie's main, the worker that loses a race
-waits until its request times out.
+The fix is Magpie's commit 8a8f50b, on its main since 2026-12-19: each
+verb's answer is checked where it is made, and a refusal is answered with
+400 and why. Its tests are the package's door test (a refused lookup, a
+missing log and a conflict, answered 400) and an over-the-wire check in
+tests/doors.py (each refusal answered within 10 s). No Magpie release
+carries it yet, so `tests/journal.py` (and so Raven's `./test.sh`) needs
+a checkout of Magpie's main beside this one (`../magpie`, or `MAGPIE`
+naming another). Against v0.1.2, the worker that loses a race waits
+until its request times out. The journal's crowfile names v0.1.2, the
+latest release, until a release carries both fixes.
 
 **Every fenced write read the whole log.** The first measurement put a
 fenced append at 10 a second against a plain Magpie batch's 51, and each
@@ -137,12 +139,12 @@ check runs against the index in memory, in microseconds. It did so only
 while rows were pending. A commit flushes before it answers, so the next
 commit's put found nothing pending and read the log's head again from
 disk. That reread let the index go, and the check after it rebuilt the
-index by reading every file. The fix is on the same Magpie branch: the
-reread keeps the index where the log is as this process left it (its head
-where the tail's last put left it, its keys unchanged), and lets it go
-where another process wrote since. Its test drives the reread both ways
-and fails without the fix. After it, a fenced append costs what a batch
-costs.
+index by reading every file. The fix, Magpie's commit c4b3449, is on its
+main too: the reread keeps the index where the log is as this process
+left it (its head where the tail's last put left it, its keys unchanged),
+and lets it go where another process wrote since. Its test drives the
+reread both ways and fails without the fix. After it, a fenced append
+costs what a batch costs.
 
 **The same mistake elsewhere.** A scan for functions that test `.ok` of
 their own parameter found it in Crow's ClickHouse driver as well.
