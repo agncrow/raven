@@ -1,2 +1,2 @@
 name = 'journal'
-deps = map[magpie = 'github.com/agncrow/magpie/packages/magpie@v0.1.2']
+deps = map[magpie = 'github.com/agncrow/magpie/packages/magpie@v0.1.3']
