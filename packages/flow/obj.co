@@ -1,0 +1,167 @@
+--- `use flow.obj`: JSON objects as text, for a run's state and a node's
+--- update. A parsed value cannot be changed in place, so an object is
+--- taken apart into a map of each field's JSON text, changed there, and
+--- written back: `fields`, `object`, `put`, `get`, `has_field`, `merge`
+--- and `reduce`, the reducers a graph declares for its fields.
+
+
+--- `fields[text]`: an object's fields as a map of each field's JSON text;
+--- an empty map for empty text, `{}` or anything not an object
+fn fields[text]
+    out = map[]
+    t = trim[text]
+    if t eq '' or not starts[t, '{']
+        return out
+    o = json[t]
+    if not o.ok
+        return out
+    for k in keys[o]
+        v = o[k]
+        if v.ok
+            out = set[out, k, encode[v]]
+        else
+            --- (JSON's null, which a parsed value holds as an error)
+            out = set[out, k, 'null']
+    return out
+
+--- `object[m]`: the map of fields' JSON text written as one object
+fn object[m]
+    parts = for k in keys[m]
+        '`encode[k]`: `m[k]`'
+    inner = join[parts, ', ']
+    return '{`inner`}'
+
+--- `get[text, name, default]`: a field's JSON text, the default where the
+--- object lacks it
+fn get[text, name, default]
+    m = fields[text]
+    if name in m
+        return m[name]
+    return default
+
+--- `has_field[text, name]`: whether the object holds the field
+fn has_field[text, name]
+    return name in fields[text]
+
+--- `put[text, name, value]`: the object with the field set to the JSON
+--- text `value`
+fn put[text, name, value]
+    return object[set[fields[text], name, value]]
+
+--- `quoted[s]`: text as a JSON string
+fn quoted[s]
+    return encode[s]
+
+--- `items[text]`: a JSON list's items, each as its JSON text; an empty
+--- list for anything else
+fn items[text]
+    out = []
+    t = trim[text]
+    if not starts[t, '[']
+        return out
+    xs = json[t]
+    if not xs.ok
+        return out
+    for x in xs
+        if x.ok
+            out = push[out, encode[x]]
+        else
+            out = push[out, 'null']
+    return out
+
+--- `list_of[parts]`: JSON texts written as one list
+fn list_of[parts]
+    inner = join[parts, ',']
+    return '[`inner`]'
+
+--- `texts[text]`: a JSON list of strings as a list of text
+fn texts[text]
+    out = []
+    for x in items[text]
+        out = push[out, str[json[x]]]
+    return out
+
+--- `strings[xs]`: a list of text written as a JSON list of strings
+fn strings[xs]
+    parts = for x in xs
+        encode[x]
+    return list_of[parts]
+
+--- a reducer applied: what a field holds after an update, given what it
+--- held (`old`, empty text for nothing) and the update's value (`new`)
+fn reduce[how, old, new]
+    if how eq 'append'
+        if old eq '' or old eq 'null'
+            return new
+        both = concat[items[old], items[new]]
+        return list_of[both]
+    if how eq 'union'
+        out = items[old]
+        if old eq '' or old eq 'null'
+            out = []
+        for x in items[new]
+            if x not in out
+                out = push[out, x]
+        return list_of[out]
+    if how eq 'add'
+        if old eq '' or old eq 'null'
+            return new
+        a = json[old]
+        b = json[new]
+        if type[a] eq 'int' and type[b] eq 'int'
+            return str[int[a] + int[b]]
+        return str[float[a] + float[b]]
+    if how eq 'merge'
+        if old eq '' or old eq 'null'
+            return new
+        m = fields[old]
+        n = fields[new]
+        for k in keys[n]
+            m = set[m, k, n[k]]
+        return object[m]
+    return new
+
+--- `merge[state, update, reducers]`: the update's fields laid over the
+--- state, each through its reducer (`reducers` a map of field to
+--- `replace`, `append`, `union`, `add` or `merge`; a field without one
+--- is replaced)
+fn merge[state, update, reducers]
+    s = fields[state]
+    u = fields[update]
+    for k in keys[u]
+        how = 'replace'
+        if k in reducers
+            how = reducers[k]
+        old = ''
+        if k in s
+            old = s[k]
+        s = set[s, k, reduce[how, old, u[k]]]
+    return object[s]
+
+--- `pick[text, names]`: the object with only the fields named that it holds
+fn pick[text, names]
+    m = fields[text]
+    out = map[]
+    for k in names
+        if k in m
+            out = set[out, k, m[k]]
+    return object[out]
+
+--- `field_names[text]`: the object's field names
+fn field_names[text]
+    return keys[fields[text]]
+
+test[]
+    merge['{"a": 1, "xs": [1]}', '{"a": 2, "xs": [2, 3], "n": 4}', map[xs = 'append']] eq '{"a": 2, "n": 4, "xs": [1,2,3]}'
+    reduce['add', '2', '3'] eq '5'
+    reduce['add', '', '3'] eq '3'
+    reduce['union', '["a"]', '["a", "b"]'] eq '["a","b"]'
+    reduce['merge', '{"x": 1}', '{"y": 2}'] eq '{"x": 1, "y": 2}'
+    put['{}', 'k', '"v"'] eq '{"k": "v"}'
+    put['{"h": null}', 'k', '1'] eq '{"h": null, "k": 1}'
+    items['[1, null]'] eq ['1', 'null']
+    get['{"k": [1]}', 'k', 'null'] eq '[1]'
+    get['{"k": [1]}', 'z', 'null'] eq 'null'
+    pick['{"a": 1, "b": 2}', ['b', 'c']] eq '{"b": 2}'
+    texts['["x", "y"]'] eq ['x', 'y']
+    strings[['x']] eq '["x"]'

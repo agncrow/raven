@@ -1,0 +1,9 @@
+reach crow_modules/routing/main.co
+  files: canonical, exists, file, filesize, ls
+  files.write: flushed, mkdir, move, rm
+  network: request
+  clock: now
+  process: env
+  exit: exit
+  session: later
+  waits: sleep

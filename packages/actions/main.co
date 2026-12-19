@@ -1,0 +1,1034 @@
+--- `use actions`: governed writes to a system of record — Honeyguide's
+--- safe actions, written in Crow on Magpie. An action names an object, the
+--- fields it may change, its risk and its business rules. A proposal of
+--- one is validated and previewed as an exact field-level change, then
+--- decided by policy (rules written as functions, or Open Policy Agent
+--- over HTTP, with a conservative default and engines that fail closed),
+--- approved where policy asks (a quorum, delegation, timeouts that expire
+--- or escalate; an approval never carries over to a record that has since
+--- changed) and executed under guards (kill switches by tenant, connector,
+--- workflow and action, a blast-radius cap, a rate limit, a circuit
+--- breaker, shadow mode) through a ledger of one row per action:
+--- idempotency keys, a conditional write, read-back verification, and
+--- reconciliation of a write whose outcome is unknown, so a worker that
+--- dies during a write never causes a second one. Compensation undoes a
+--- write as a new governed action. Inside a workflow, `act` does all of
+--- it as journaled calls, and a run that needs an approval waits for it
+--- without a worker. The simulated CRM — records with versions,
+--- idempotency keys, an audit trail and faults injected on request — is
+--- what the examples and tests write to.
+--- A package, called qualified; REFERENCE.md lists every function.
+use sys
+use memory
+use frame as fr
+use magpie
+use flow
+use obj
+use cedar
+
+--- ── the simulated CRM ─────────────────────────────────────────────────
+
+fn _now_ms[]
+    return flow.now_ms[]
+
+fn _crm_row[record, object, version, fields, idem, op, by]
+    return fr.new[record = [record], object = [object], version = [version], fields = [fields], idem = [idem], op = [op], by = [by], at = [_now_ms[]]]
+
+--- `crm[dir]`: a simulated system of record at `dir`, made where it is not
+--- yet: each write a row (the record, its object, its version, its fields
+--- as JSON after the write, the write's idempotency key, `create` or
+--- `update`, who wrote it, when), so the log is its audit trail
+fn crm[dir]
+    last = magpie.head[dir]
+    if last.ok and last gte 0
+        return dir
+    first = magpie.batch[dir, _crm_row['#crm', 'crm', 0, '{}', '', 'opened', 'crm'], by = ['record']]
+    if not first.ok
+        return error[first.reason, 'actions']
+    return dir
+
+--- a record as the CRM holds it: its id, object, version, fields (JSON)
+--- and where its newest row is (-1 where there is no such record)
+struct Record [id, object, version, fields, pos]
+
+--- `record[crm, id]`: a record as it stands
+fn record[crm_dir, id]
+    rows = magpie.latest[crm_dir, equal = [id]]
+    if not rows.ok or len[rows] eq 0
+        return Record[id, '', 0, '{}', -1]
+    return Record[id, str[rows.object[0]], int[rows.version[0]], str[rows.fields[0]], int[rows._pos[0]]]
+
+--- `create_record[crm, id, object, fields]`: a record made (an error where
+--- the id is taken)
+fn create_record[crm_dir, id, object, fields]
+    at = magpie.commit[crm_dir, _crm_row[id, object, 1, fields, '', 'create', 'seed'], seen = -1, columns = ['record'], equal = [id]]
+    if not at.ok
+        return error['the CRM holds a record `id` already', 'actions']
+    return record[crm_dir, id]
+
+--- `records[crm, object]`: every record of an object as it stands (JSON
+--- list of {id, version, fields})
+fn records[crm_dir, object]
+    rows = magpie.latest[crm_dir]
+    out = []
+    for i in range[len[rows]]
+        if str[rows.object[i]] eq object
+            out = push[out, '{"id": `encode[str[rows.record[i]]]`, "version": `int[rows.version[i]]`, "fields": `str[rows.fields[i]]`}']
+    glued = join[out, ', ']
+    return '[`glued`]'
+
+--- `history[crm, id]`: a record's audit trail (frame: version, fields,
+--- idem, op, by, at)
+fn history[crm_dir, id]
+    return magpie.lookup[crm_dir, ['record'], [id]]
+
+struct Faults [fail_next, lose_answer, slow_ms]
+
+fn _faults[crm_dir]
+    return recall['actions/faults/`crm_dir`', Faults[0, 0, 0]]
+
+--- `inject[crm, fail_next = 0, lose_answer = 0, slow_ms = 0]`: faults the
+--- CRM answers its next writes with: `fail_next` writes refused (a 503),
+--- `lose_answer` writes made but answered with a timeout (an outcome the
+--- writer cannot know), each write slowed by `slow_ms`
+fn inject[crm_dir, fail_next = 0, lose_answer = 0, slow_ms = 0]
+    remember['actions/faults/`crm_dir`', Faults[fail_next, lose_answer, slow_ms]]
+    return true
+
+--- `crm_write[crm, id, object, changes, idem, seen, by]`: the CRM's own
+--- write: refused where the record changed since its version `seen`
+--- (a conditional write; -1 for a new record), answered the earlier
+--- write's record where the idempotency key was used already
+fn crm_write[crm_dir, id, object, changes, idem, seen, by]
+    if _is_sf[crm_dir]
+        return _sf_write[crm_dir, id, object, changes, idem, seen]
+    f = _faults[crm_dir]
+    if f.slow_ms gt 0
+        sleep[f.slow_ms]
+    if f.fail_next gt 0
+        remember['actions/faults/`crm_dir`', Faults[f.fail_next - 1, f.lose_answer, f.slow_ms]]
+        return error['503: the CRM is unavailable', 'crm']
+    if idem ne ''
+        done = magpie.lookup[crm_dir, ['idem'], [idem]]
+        if done.ok and len[done] gt 0
+            return record[crm_dir, id]
+    now_r = record[crm_dir, id]
+    if now_r.version ne seen and seen gte 0
+        return error['conflict: record `id` is at version `now_r.version`, not `seen`', 'crm']
+    merged = obj.merge[now_r.fields, changes, map[]]
+    op = 'update'
+    if now_r.pos lt 0
+        op = 'create'
+    at = magpie.commit[crm_dir, _crm_row[id, object, now_r.version + 1, merged, idem, op, by], seen = now_r.pos, columns = ['record'], equal = [id]]
+    if not at.ok
+        return error['conflict: record `id` changed during the write', 'crm']
+    f2 = _faults[crm_dir]
+    if f2.lose_answer gt 0
+        remember['actions/faults/`crm_dir`', Faults[f2.fail_next, f2.lose_answer - 1, f2.slow_ms]]
+        return error['timeout: the CRM did not answer', 'crm']
+    return record[crm_dir, id]
+
+--- ── Salesforce ────────────────────────────────────────────────────────
+
+--- `salesforce[instance, token_env = 'SALESFORCE_TOKEN', key_field = 'Raven_Key__c', api = 'v62.0']`:
+--- a connector to a Salesforce org over its REST API, to give a desk in
+--- place of a simulated CRM's directory. The access token is read from the
+--- environment variable `token_env` at each call (the connector obtains no
+--- token: the OAuth flow that fits the deployment puts it there). Writes
+--- are safe the way the REST API allows: an update carries
+--- `If-Unmodified-Since` with the record's last modified date as it was
+--- previewed, and Salesforce answers 412 where it changed since; every
+--- write stamps `key_field` (a unique text field and an external ID) with
+--- the action's idempotency key, so a write whose answer was lost is found
+--- by a query instead of being made again. HTTP dates count seconds, so
+--- the desk reads every write back. The org's daily API use, from each
+--- answer's `Sforce-Limit-Info`, is kept (`api_usage`)
+fn salesforce[instance, token_env = 'SALESFORCE_TOKEN', key_field = 'Raven_Key__c', api = 'v62.0']
+    return 'salesforce|`instance`|`token_env`|`key_field`|`api`'
+
+fn _is_sf[c]
+    return starts[c, 'salesforce|']
+
+struct SfConn [instance, token_env, key_field, api]
+
+struct SfUsage [info]
+
+fn _sf[c]
+    parts = split[c, '|']
+    return SfConn[parts[1], parts[2], parts[3], parts[4]]
+
+fn _sf_headers[s]
+    token = env[s.token_env]
+    if not token.ok
+        token = ''
+    return map[authorization = 'Bearer `token`', 'content-type' = 'application/json', accept = 'application/json']
+
+fn _sf_url[s, object, id]
+    return '`s.instance`/services/data/`s.api`/sobjects/`object`/`id`'
+
+--- the org's API use as its last answer said it (`used/limit`), kept per
+--- instance
+fn _sf_note_usage[s, r]
+    if 'sforce-limit-info' in r.headers
+        info = str[r.headers['sforce-limit-info']]
+        remember['actions/sf-usage/`s.instance`', SfUsage[info]]
+    return true
+
+--- `api_usage[connector]`: the org's API use of the day as Salesforce last
+--- reported it (`api-usage=25/15000`), empty before any call
+fn api_usage[c]
+    if not _is_sf[c]
+        return ''
+    return recall['actions/sf-usage/`_sf[c].instance`', SfUsage['']].info
+
+--- a Salesforce date (`2026-12-19T10:00:00.000+0000`) as milliseconds
+--- since the epoch: a record's version
+fn _sf_ms[when]
+    t = when
+    if ends[t, '+0000']
+        t = '`slice[t, 0, len[t] - 5]`Z'
+    m = moment[t]
+    if not m.ok
+        return 0
+    return int[float[m] * 1000.0]
+
+fn _two[n]
+    if n lt 10
+        return '0`n`'
+    return '`n`'
+
+--- milliseconds as an HTTP date (`Sat, 19 Dec 2026 10:00:00 GMT`)
+fn _http_date[ms]
+    m = moment[float[ms] / 1000.0]
+    days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+    months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    return '`days[m.weekday - 1]`, `_two[m.day]` `months[m.month - 1]` `m.year` `_two[m.hour]`:`_two[m.minute]`:`_two[m.second]` GMT'
+
+--- a record read from the org: its fields without Salesforce's
+--- `attributes`, its version its last modified date
+fn _sf_record[c, object, id]
+    s = _sf[c]
+    r = request[_sf_url[s, object, id], 'GET', headers = _sf_headers[s], timeout = 20]
+    if not r.ok
+        return error['timeout: Salesforce did not answer: `r.reason`', 'crm']
+    u = _sf_note_usage[s, r]
+    if r.status eq 404
+        return Record[id, object, 0, '{}', -1]
+    if r.status ne 200
+        return error['`r.status`: Salesforce refused the read: `r.body`', 'crm']
+    o = json[r.body]
+    kept = []
+    for n in obj.field_names[r.body]
+        if n ne 'attributes'
+            kept = push[kept, n]
+    fields = obj.pick[r.body, kept]
+    v = 0
+    lm = o['LastModifiedDate']
+    if lm.ok
+        v = _sf_ms[str[lm]]
+    return Record[id, object, v, fields, 0]
+
+--- the record a write stamped with `key`, found by a query (-1 as its
+--- place where none was)
+fn _sf_by_key[c, object, key]
+    s = _sf[c]
+    q = 'SELECT Id FROM `object` WHERE `s.key_field` = \'`replace[key, \'\\\'\', \'\']`\''
+    r = request['`s.instance`/services/data/`s.api`/query', 'GET', query = map[q = q], headers = _sf_headers[s], timeout = 20]
+    if not r.ok
+        return error['timeout: Salesforce did not answer: `r.reason`', 'crm']
+    u = _sf_note_usage[s, r]
+    if r.status ne 200
+        return error['`r.status`: Salesforce refused the query: `r.body`', 'crm']
+    found = json[r.body]['records']
+    if not found.ok or len[found] eq 0
+        return ''
+    return str[found[0]['Id']]
+
+--- an update through the REST API: conditional on the version previewed,
+--- stamped with the idempotency key; a 412 is a conflict, a 429 or a 5xx a
+--- refusal to try again, no answer an outcome unknown (a timeout)
+fn _sf_write[c, id, object, changes, idem, seen]
+    s = _sf[c]
+    body = changes
+    if idem ne ''
+        body = obj.put[changes, s.key_field, encode[idem]]
+    h = _sf_headers[s]
+    if seen gt 0
+        h['if-unmodified-since'] = _http_date[seen]
+    r = request[_sf_url[s, object, id], 'PATCH', body, headers = h, timeout = 20]
+    if not r.ok
+        return error['timeout: Salesforce did not answer: `r.reason`', 'crm']
+    u = _sf_note_usage[s, r]
+    if r.status eq 412
+        return error['conflict: record `id` changed since it was previewed', 'crm']
+    if r.status eq 429 or r.status gte 500
+        return error['503: Salesforce is unavailable (`r.status`)', 'crm']
+    if r.status ne 204 and r.status ne 200
+        return error['`r.status`: Salesforce refused the write: `r.body`', 'crm']
+    return _sf_record[c, object, id]
+
+--- a record of the connector's kind: the simulated CRM's, or the org's
+fn record_in[crm_dir, object, id]
+    if _is_sf[crm_dir]
+        return _sf_record[crm_dir, object, id]
+    return record[crm_dir, id]
+
+--- whether a write stamped with `key` was made
+fn _written_with[crm_dir, object, key]
+    if _is_sf[crm_dir]
+        found = _sf_by_key[crm_dir, object, key]
+        if not found.ok
+            return found
+        return found ne ''
+    done = magpie.lookup[crm_dir, ['idem'], [key]]
+    return done.ok and len[done] gt 0
+
+--- ── actions and proposals ─────────────────────────────────────────────
+
+--- an action: its name, the object it changes, the fields it may change,
+--- its risk (`low`, `medium`, `high`), its business rules (functions of
+--- the change, JSON, answering why it is refused or empty text), and the
+--- connector it writes through
+struct Action [name, object, fields, risk, rules, connector]
+
+--- `action[name, object, fields, risk = 'low', rules = [], connector = 'crm']`
+fn action[name, object, fields, risk = 'low', rules = [], connector = 'crm']
+    return Action[name, object, fields, risk, rules, connector]
+
+--- a desk: where actions are kept (the ledger, approvals, switches and
+--- delegations, Magpie logs under `dir`), the CRM written to, the policy
+--- rules (functions of the facts, JSON, answering `allow`, `deny`,
+--- `approve` or empty text for no opinion), an OPA URL (empty for none),
+--- the approvers and the quorum, the blast-radius cap (changes per action
+--- an hour, 0 for none), the rate limit (writes per connector a minute, 0
+--- for none), whether it is in shadow mode, and its Cedar policies (text,
+--- none where empty)
+struct Desk [dir, crm, policies, opa, approvers, quorum, cap, rate, shadow, cedar_rules]
+
+fn _log_keys[dir, by_keys]
+    last = magpie.head[dir]
+    if last.ok and last gte 0
+        return dir
+    first = magpie.batch[dir, _ledger_row['#opened', '', '', '', '', 'opened', '', 0, ''], by = by_keys]
+    return dir
+
+--- `desk[dir, crm, policies = [], opa = '', approvers = [], quorum = 1, cap = 0, rate = 0, shadow = false, cedar_rules = '']`
+fn desk[dir, crm_dir, policies = [], opa = '', approvers = [], quorum = 1, cap = 0, rate = 0, shadow = false, cedar_rules = '']
+    made = _log_keys['`dir`/ledger', ['id']]
+    a = _approvals_open['`dir`/approvals']
+    s = _switches_open['`dir`/switches']
+    return Desk[dir, crm_dir, policies, opa, approvers, quorum, cap, rate, shadow, cedar_rules]
+
+--- a proposal (JSON): its id (its idempotency key: the same proposal from
+--- the same run and step is the same action), the action, the record and
+--- its version when proposed, the change, the preview (each field from and
+--- to), why, the tenant, workflow and run, and the trust label of what
+--- the proposal was made from
+fn _proposal_id[a, rec, changes, run, step_key]
+    whole = '`a.name`|`rec`|`changes`|`run`|`step_key`'
+    h = slice[hash[whole, 'sha256'], 0, 16]
+    return 'p-`h`'
+
+--- `propose[d, a, rec, changes, why = '', tenant = 'default', workflow = '', run = '', trust = '', step_key = '']`:
+--- a proposal validated and previewed: the fields the action may change,
+--- its rules, and the exact change against the record as it stands;
+--- answers the proposal (JSON) or an error of kind `actions`
+fn propose[d, a, rec, changes, why = '', tenant = 'default', workflow = '', run = '', trust = '', step_key = '']
+    c = json[changes]
+    if not c.ok or type[c] ne 'map'
+        return error['a change is a JSON object of fields', 'actions']
+    names = obj.field_names[changes]
+    for f in names
+        if f not in a.fields
+            return error['action `a.name` may not change `f` (it may change `obj.strings[a.fields]`)', 'actions']
+    for ri in range[len[a.rules]]
+        bad = _called[a.rules[ri], changes]
+        if bad ne ''
+            return error['action `a.name` refused by a rule: `bad`', 'actions']
+    now_r = record_in[d.crm, a.object, rec]
+    if not now_r.ok
+        return now_r
+    if now_r.pos gte 0 and now_r.object ne a.object
+        return error['record `rec` is a `now_r.object`, not a `a.object`', 'actions']
+    lines = []
+    for f in names
+        before = obj.get[now_r.fields, f, 'null']
+        after = obj.get[changes, f, 'null']
+        if before ne after
+            lines = push[lines, '{"field": `encode[f]`, "from": `before`, "to": `after`}']
+    t = trust
+    if t eq ''
+        t = '{"trust": "trusted", "sources": []}'
+    pid = _proposal_id[a, rec, changes, run, step_key]
+    glued = join[lines, ', ']
+    return '{"id": `encode[pid]`, "action": `encode[a.name]`, "object": `encode[a.object]`, "record": `encode[rec]`, "version": `now_r.version`, "changes": `changes`, "preview": [`glued`], "why": `encode[why]`, "tenant": `encode[tenant]`, "workflow": `encode[workflow]`, "run": `encode[run]`, "trust": `t`, "risk": `encode[a.risk]`, "connector": `encode[a.connector]`}'
+
+--- a rule or a policy called by name with its one argument (JSON text),
+--- its answer as text (a rule may answer a value that can fail, which no
+--- call by position can hold)
+fn _called[f, arg]
+    named = str[describe[f].params[0].name]
+    out = apply[f, json['{`encode[named]`: `encode[arg]`}']]
+    if not out.ok
+        return out
+    parsed = json[out]
+    if parsed.ok and type[parsed] eq 'str'
+        return str[parsed]
+    return str[out]
+
+--- ── policy ────────────────────────────────────────────────────────────
+
+--- `facts[d, p]`: what policy sees of a proposal (JSON): the proposal, its
+--- risk, how many changes the action made in the last hour, and the trust
+--- of what it was made from
+fn facts[d, p]
+    o = json[p]
+    recent = _recent[d, str[o.action], 3600000]
+    t = str[o.trust['trust']]
+    names = obj.strings[obj.field_names[encode[o.changes]]]
+    return '{"proposal": `p`, "risk": `encode[str[o.risk]]`, "recent": `recent`, "trust": `encode[t]`, "tenant": `encode[str[o.tenant]]`, "fields": `names`}'
+
+--- `default_policy[facts]`: the conservative default: a high risk, or a
+--- medium one made from untrusted text, asks a person; the rest is allowed
+fn default_policy[f]
+    o = json[trim[f]]
+    risk = str[o.risk]
+    t = str[o.trust]
+    if risk eq 'high'
+        return 'approve'
+    if risk eq 'medium' and t eq 'untrusted'
+        return 'approve'
+    return 'allow'
+
+fn _rank[word]
+    if word eq 'deny'
+        return 3
+    if word eq 'approve'
+        return 2
+    if word eq 'allow'
+        return 1
+    return 0
+
+--- OPA asked over HTTP (`POST <opa>` with `{"input": facts}`); its
+--- `result` is the decision, or `{"decision": …}`. Fails closed: an OPA
+--- that cannot be reached or answers anything else denies
+fn _opa[url, f]
+    r = request[url, 'POST', '{"input": `f`}', headers = map['content-type' = 'application/json'], timeout = 5]
+    if not r.ok
+        return 'deny'
+    if r.status ne 200
+        return 'deny'
+    o = json[r.body]
+    if not o.ok or 'result' not in o
+        return 'deny'
+    res = o.result
+    if type[res] eq 'str'
+        w = str[res]
+        if _rank[w] gt 0
+            return w
+        return 'deny'
+    if type[res] eq 'map' and 'decision' in res
+        w2 = str[res.decision]
+        if _rank[w2] gt 0
+            return w2
+    return 'deny'
+
+--- the desk's Cedar policies asked as Honeyguide asks them: principal
+--- `User::"<run or desk>"`, action `Action::"<action>"`, resource
+--- `Record::"<object>/<record>"`, and a context of `risk` (1 low to 3 high),
+--- `tenant`, `changed_fields`, `has_untrusted_text`, `trust`,
+--- `recent_writes` and `approved`. Allowed as it is: `allow`; allowed only
+--- with `approved` set: `approve`; else, and where a policy cannot be read
+--- or evaluated, `deny` (fails closed)
+fn _cedar_word[d, p]
+    o = json[p]
+    risk = 1
+    if str[o.risk] eq 'medium'
+        risk = 2
+    if str[o.risk] eq 'high'
+        risk = 3
+    t = str[o.trust['trust']]
+    names = obj.strings[obj.field_names[encode[o.changes]]]
+    untrusted = t eq 'untrusted'
+    recent = _recent[d, str[o.action], 3600000]
+    who = str[o.run]
+    if who eq ''
+        who = 'desk'
+    principal = 'User::"`who`"'
+    act = 'Action::"`str[o.action]`"'
+    res = 'Record::"`str[o.object]`/`str[o.record]`"'
+    base = '"risk": `risk`, "tenant": `encode[str[o.tenant]]`, "changed_fields": `names`, "has_untrusted_text": `untrusted`, "trust": `encode[t]`, "recent_writes": `recent`'
+    first = cedar.authorized[d.cedar_rules, principal, act, res, '{`base`, "approved": false}']
+    if not first.ok
+        return 'deny'
+    if str[json[first].decision] eq 'allow'
+        return 'allow'
+    second = cedar.authorized[d.cedar_rules, principal, act, res, '{`base`, "approved": true}']
+    if not second.ok
+        return 'deny'
+    if str[json[second].decision] eq 'allow'
+        return 'approve'
+    return 'deny'
+
+--- `decide[d, p]`: policy's decision on a proposal — `allow`, `approve`
+--- or `deny` — with why (JSON: decision, by): the strictest answer of the
+--- desk's rules, OPA and the default (a rule's or OPA's `allow` stands
+--- over the default's `approve`; a failure of either denies)
+fn decide[d, p]
+    f = facts[d, p]
+    word = ''
+    by = 'default'
+    for pi in range[len[d.policies]]
+        said = _called[d.policies[pi], f]
+        if not said.ok
+            return '{"decision": "deny", "by": "a policy rule failed"}'
+        if _rank[said] gt _rank[word]
+            word = said
+            by = 'rule'
+    if d.opa ne ''
+        o = _opa[d.opa, f]
+        if _rank[o] gt _rank[word]
+            word = o
+            by = 'opa'
+    if d.cedar_rules ne ''
+        cw = _cedar_word[d, p]
+        if _rank[cw] gt _rank[word]
+            word = cw
+            by = 'cedar'
+    if word eq ''
+        word = default_policy[f]
+        by = 'default'
+    return '{"decision": `encode[word]`, "by": `encode[by]`}'
+
+--- ── approvals ─────────────────────────────────────────────────────────
+
+fn _approval_row[id, proposal, status, votes, deadline, on_timeout, quorum]
+    return fr.new[id = [id], proposal = [proposal], status = [status], votes = [votes], deadline = [deadline], on_timeout = [on_timeout], quorum = [quorum], at = [_now_ms[]]]
+
+fn _approvals_open[dir]
+    last = magpie.head[dir]
+    if last.ok and last gte 0
+        return dir
+    first = magpie.batch[dir, _approval_row['#opened', '{}', 'opened', '[]', 0, '', 0], by = ['id']]
+    return dir
+
+--- an approval as it stands: its id (the proposal's), the proposal, its
+--- status (`pending`, `approved`, `rejected`, `expired`, `escalated`), the
+--- votes (JSON list of {who, yes, for}), its deadline (ms, 0 for none),
+--- what a timeout does, the quorum, and where it was written
+struct Approval [id, proposal, status, votes, deadline, on_timeout, quorum, pos]
+
+--- `approval[d, id]`
+fn approval[d, id]
+    rows = magpie.latest['`d.dir`/approvals', equal = [id]]
+    if not rows.ok or len[rows] eq 0
+        return Approval[id, '{}', '', '[]', 0, '', 0, -1]
+    return Approval[id, str[rows.proposal[0]], str[rows.status[0]], str[rows.votes[0]], int[rows.deadline[0]], str[rows.on_timeout[0]], int[rows.quorum[0]], int[rows._pos[0]]]
+
+--- `ask_approval[d, p, seconds = 0.0, on_timeout = 'expire']`: a person's
+--- approval asked of the exact change, answered by the desk's approvers
+--- (`quorum` of them); after `seconds` it expires or escalates. Asking
+--- twice for one proposal is one request
+fn ask_approval[d, p, seconds = 0.0, on_timeout = 'expire']
+    id = str[json[p].id]
+    deadline = 0
+    if seconds gt 0.0
+        deadline = _now_ms[] + int[seconds * 1000.0]
+    at = magpie.commit['`d.dir`/approvals', _approval_row[id, p, 'pending', '[]', deadline, on_timeout, d.quorum], seen = -1, columns = ['id'], equal = [id]]
+    return approval[d, id]
+
+--- `delegate[d, from, to]`: an approver's vote given to another
+fn delegate[d, giver, taker]
+    remember['actions/delegate/`d.dir`/`taker`', Who[giver]]
+    return true
+
+struct Who [name]
+
+--- the approver a person votes for: themselves, or whoever delegated to
+--- them
+fn _voting_for[d, who]
+    if who in d.approvers
+        return who
+    w = recall['actions/delegate/`d.dir`/`who`', Who['']]
+    return w.name
+
+--- `vote[d, id, who, yes, remark = '']`: an approver's vote on an approval:
+--- refused from someone who is not an approver (nor holds one's vote),
+--- twice for one approver, or once it is decided; the approval as it
+--- stands after (a `no` rejects it; `quorum` yeses approve it)
+fn vote[d, id, who, yes, remark = '']
+    a = approval[d, id]
+    if a.pos lt 0
+        return error['no approval `id`', 'actions']
+    if a.status ne 'pending'
+        return error['approval `id` is `a.status` already', 'actions']
+    for_who = _voting_for[d, who]
+    if for_who eq ''
+        return error['`who` is not an approver', 'actions']
+    votes = json[a.votes]
+    yeses = 0
+    for v in votes
+        if str[v['for']] eq for_who
+            return error['`for_who` has voted on `id` already', 'actions']
+        if v.yes eq true
+            yeses = yeses + 1
+    status = 'pending'
+    if not yes
+        status = 'rejected'
+    else
+        yeses = yeses + 1
+        if yeses gte a.quorum
+            status = 'approved'
+    line = '{"who": `encode[who]`, "for": `encode[for_who]`, "yes": `yes`, "note": `encode[remark]`}'
+    more = obj.reduce['append', a.votes, '[`line`]']
+    at = magpie.commit['`d.dir`/approvals', _approval_row[id, a.proposal, status, more, a.deadline, a.on_timeout, a.quorum], seen = a.pos, columns = ['id'], equal = [id]]
+    if not at.ok
+        return error['approval `id` changed while the vote was counted', 'actions']
+    return approval[d, id]
+
+--- `vote_all[d, ids, who, yes, remark = '']`: one person's vote on a batch
+--- of approvals at once, each counted as `vote` counts it; answers how
+--- many of them it settled (approved or rejected)
+fn vote_all[d, ids, who, yes, remark = '']
+    k = 0
+    for id in ids
+        v = vote[d, id, who, yes, remark = remark]
+        if v.ok and v.status ne 'pending'
+            k = k + 1
+    return k
+
+--- `expire_due[d]`: the approvals past their deadline expired or
+--- escalated; answers how many
+fn expire_due[d]
+    rows = magpie.latest['`d.dir`/approvals']
+    k = 0
+    clock = _now_ms[]
+    for i in range[len[rows]]
+        if str[rows.status[i]] eq 'pending' and int[rows.deadline[i]] gt 0 and int[rows.deadline[i]] lte clock
+            status = 'expired'
+            if str[rows.on_timeout[i]] eq 'escalate'
+                status = 'escalated'
+            id = str[rows.id[i]]
+            at = magpie.commit['`d.dir`/approvals', _approval_row[id, str[rows.proposal[i]], status, str[rows.votes[i]], int[rows.deadline[i]], str[rows.on_timeout[i]], int[rows.quorum[i]]], seen = int[rows._pos[i]], columns = ['id'], equal = [id]]
+            if at.ok
+                k = k + 1
+    return k
+
+--- `pending[d]`: the approvals waiting for a person (frame)
+fn pending[d]
+    rows = magpie.latest['`d.dir`/approvals']
+    return rows[rows.status eq 'pending']
+
+--- ── guards ────────────────────────────────────────────────────────────
+
+fn _switch_row[scope, on, why]
+    return fr.new[scope = [scope], on = [on], why = [why], at = [_now_ms[]]]
+
+fn _switches_open[dir]
+    last = magpie.head[dir]
+    if last.ok and last gte 0
+        return dir
+    first = magpie.batch[dir, _switch_row['#opened', false, ''], by = ['scope']]
+    return dir
+
+--- `kill[d, scope, why = '', on = true]`: a kill switch thrown (`on`
+--- false: put back) for a scope — `tenant:<t>`, `connector:<c>`,
+--- `workflow:<w>` or `action:<a>`; a write in a killed scope is refused
+fn kill[d, scope, why = '', on = true]
+    at = magpie.put['`d.dir`/switches', _switch_row[scope, on, why]]
+    return at
+
+fn _killed[d, p]
+    o = json[p]
+    scopes = ['tenant:`str[o.tenant]`', 'connector:`str[o.connector]`', 'workflow:`str[o.workflow]`', 'action:`str[o.action]`']
+    for s in scopes
+        rows = magpie.latest['`d.dir`/switches', equal = [s]]
+        if rows.ok and len[rows] gt 0 and rows.on[0] eq true
+            return 'the kill switch `s` is on: `str[rows.why[0]]`'
+    return ''
+
+--- how many writes an action made (or a connector, `connector:<c>`) in
+--- the last `ms`
+fn _recent[d, name, ms]
+    rows = magpie.latest['`d.dir`/ledger']
+    if not rows.ok
+        return 0
+    since = _now_ms[] - ms
+    k = 0
+    for i in range[len[rows]]
+        st = str[rows.state[i]]
+        if (st eq 'written' or st eq 'verified') and int[rows.at[i]] gte since
+            if str[rows.action[i]] eq name or 'connector:`str[rows.connector[i]]`' eq name
+                k = k + 1
+    return k
+
+struct Breaker [fails, opened_at]
+
+fn _breaker[d, connector]
+    return recall['actions/breaker/`d.dir`/`connector`', Breaker[0, 0]]
+
+fn _breaker_counted[d, connector, ok]
+    b = _breaker[d, connector]
+    if ok
+        remember['actions/breaker/`d.dir`/`connector`', Breaker[0, 0]]
+        return true
+    at = b.opened_at
+    if b.fails + 1 gte 3
+        at = _now_ms[]
+    remember['actions/breaker/`d.dir`/`connector`', Breaker[b.fails + 1, at]]
+    return true
+
+--- why a guard refuses the write, empty text where none does
+fn guarded[d, p]
+    k = _killed[d, p]
+    if k ne ''
+        return k
+    o = json[p]
+    if d.cap gt 0 and _recent[d, str[o.action], 3600000] gte d.cap
+        return 'the blast-radius cap of `d.cap` changes an hour for `str[o.action]` is reached'
+    if d.rate gt 0 and _recent[d, 'connector:`str[o.connector]`', 60000] gte d.rate
+        return 'the rate limit of `d.rate` writes a minute through `str[o.connector]` is reached'
+    b = _breaker[d, str[o.connector]]
+    if b.opened_at gt 0 and _now_ms[] - b.opened_at lt 30000
+        return 'the circuit breaker of `str[o.connector]` is open'
+    return ''
+
+--- ── the ledger and execution ──────────────────────────────────────────
+
+fn _ledger_row[id, action, record, connector, proposal, state, outcome, version, idem]
+    return fr.new[id = [id], action = [action], record = [record], connector = [connector], proposal = [proposal], state = [state], outcome = [outcome], version = [version], idem = [idem], at = [_now_ms[]]]
+
+--- a ledger row as it stands: the proposal's id, its state (`intended`,
+--- `written`, `verified`, `failed`, `unknown`, `shadow`, `refused`), the
+--- outcome (the record's fields after, or why), the record's version
+--- after, and where it was written
+struct Entry [id, state, outcome, version, pos, proposal]
+
+--- `entry[d, id]`
+fn entry[d, id]
+    rows = magpie.latest['`d.dir`/ledger', equal = [id]]
+    if not rows.ok or len[rows] eq 0
+        return Entry[id, '', '', 0, -1, '']
+    return Entry[id, str[rows.state[0]], str[rows.outcome[0]], int[rows.version[0]], int[rows._pos[0]], str[rows.proposal[0]]]
+
+fn _ledgered[d, p, state, outcome, version, seen]
+    o = json[p]
+    id = str[o.id]
+    at = magpie.commit['`d.dir`/ledger', _ledger_row[id, str[o.action], str[o.record], str[o.connector], p, state, outcome, version, id], seen = seen, columns = ['id'], equal = [id]]
+    if not at.ok
+        return error['the ledger row of `id` changed: another worker is writing it', 'actions']
+    return entry[d, id]
+
+--- what an execution answers (JSON): the state, the outcome and the
+--- record's version
+fn _result_of[e]
+    out = e.outcome
+    if e.state eq 'failed' or e.state eq 'refused' or e.state eq 'unknown' or e.state eq 'shadow'
+        out = encode[e.outcome]
+    return '{"id": `encode[e.id]`, "state": `encode[e.state]`, "outcome": `out`, "version": `e.version`}'
+
+--- `execute[d, p, approved = false]`: a decided proposal written: refused
+--- by a guard, or where policy denied it or asked an approval it does
+--- not have; written once through the ledger (a proposal written already
+--- answers its first outcome; one whose write's outcome is unknown is
+--- reconciled against the CRM by its idempotency key, never written
+--- blind); the write conditional on the version proposed (an approval
+--- does not carry over to a record that changed); read back and
+--- verified. Answers the ledger's result (JSON: id, state, outcome,
+--- version)
+fn execute[d, p, approved = false]
+    o = json[p]
+    id = str[o.id]
+    e = entry[d, id]
+    if e.state eq 'written' or e.state eq 'verified' or e.state eq 'shadow'
+        return _result_of[e]
+    if e.state eq 'intended' or e.state eq 'unknown'
+        r = reconcile[d, id]
+        if not r.ok
+            return r
+        e2 = entry[d, id]
+        if e2.state eq 'verified' or e2.state eq 'written'
+            return _result_of[e2]
+        e = e2
+    dec = json[decide[d, p]]
+    word = str[dec.decision]
+    if word eq 'deny'
+        refused = _ledgered[d, p, 'refused', 'denied by policy (`str[dec.by]`)', 0, e.pos]
+        return _result_of[refused]
+    if word eq 'approve' and not approved
+        a = approval[d, id]
+        if a.status ne 'approved'
+            return error['action `id` needs an approval (it is `a.status`)', 'approval']
+    g = guarded[d, p]
+    if g ne ''
+        refused2 = _ledgered[d, p, 'refused', g, 0, e.pos]
+        return _result_of[refused2]
+    if d.shadow
+        sh = _ledgered[d, p, 'shadow', 'shadow mode: the write was not made', 0, e.pos]
+        return _result_of[sh]
+    intended = _ledgered[d, p, 'intended', '', 0, e.pos]
+    if not intended.ok
+        return intended
+    return _write[d, p, intended]
+
+fn _write[d, p, intended]
+    o = json[p]
+    id = str[o.id]
+    seen = int[o.version]
+    if str[o.preview] eq '[]'
+        seen = -1
+    rec_now = record_in[d.crm, str[o.object], str[o.record]]
+    if rec_now.pos lt 0
+        seen = -1
+    else
+        seen = int[o.version]
+    w = crm_write[d.crm, str[o.record], str[o.object], encode[o.changes], id, seen, 'action:`str[o.action]`']
+    if not w.ok
+        why = w.reason
+        ok_b = _breaker_counted[d, str[o.connector], false]
+        if starts[why, 'timeout']
+            u = _ledgered[d, p, 'unknown', why, 0, intended.pos]
+            return reconcile[d, id]
+        f = _ledgered[d, p, 'failed', why, 0, intended.pos]
+        return _result_of[f]
+    ok_b2 = _breaker_counted[d, str[o.connector], true]
+    written = _ledgered[d, p, 'written', w.fields, w.version, intended.pos]
+    return _verified[d, p, written]
+
+--- the write read back: each changed field holds what was written
+fn _verified[d, p, e]
+    o = json[p]
+    back = record_in[d.crm, str[o.object], str[o.record]]
+    for f in obj.field_names[encode[o.changes]]
+        if obj.get[back.fields, f, 'null'] ne obj.get[encode[o.changes], f, 'null']
+            bad = _ledgered[d, p, 'failed', 'read back: `f` does not hold what was written', back.version, e.pos]
+            return _result_of[bad]
+    v = _ledgered[d, p, 'verified', back.fields, back.version, e.pos]
+    return _result_of[v]
+
+--- `reconcile[d, id]`: a write whose outcome is unknown (a timeout, or a
+--- worker that died between its intent and its outcome) settled against
+--- the CRM: a row with its idempotency key means it was made (verified
+--- now); none means it was not, and it is made now, once
+fn reconcile[d, id]
+    e = entry[d, id]
+    if e.pos lt 0
+        return error['no ledger row `id`', 'actions']
+    if e.state ne 'intended' and e.state ne 'unknown'
+        return _result_of[e]
+    p = e.proposal
+    o = json[p]
+    made = _written_with[d.crm, str[o.object], id]
+    if not made.ok
+        return made
+    if made
+        back = record_in[d.crm, str[o.object], str[o.record]]
+        w = _ledgered[d, p, 'written', back.fields, back.version, e.pos]
+        return _verified[d, p, w]
+    return _write[d, p, e]
+
+--- `compensate[d, id, why = 'compensation']`: a verified write undone as a
+--- new proposal (each changed field back to what it was), governed as
+--- any other: answers the proposal, to decide and execute
+fn compensate[d, a, id, why = 'compensation']
+    e = entry[d, id]
+    if e.state ne 'verified' and e.state ne 'written'
+        return error['action `id` is `e.state`: only a write can be undone', 'actions']
+    o = json[e.proposal]
+    back = []
+    for line in o.preview
+        was = line['from']
+        back = push[back, '`encode[str[line.field]]`: `encode[was]`']
+    glued = join[back, ', ']
+    return propose[d, a, str[o.record], '{`glued`}', why = why, tenant = str[o.tenant], workflow = str[o.workflow], run = str[o.run], step_key = 'undo:`id`']
+
+--- `ledger[d]`: every action's newest ledger row (frame)
+fn ledger[d]
+    return magpie.latest['`d.dir`/ledger']
+
+--- ── inside a workflow ─────────────────────────────────────────────────
+
+--- `act[ctx, d, a, rec, changes, why = '', seconds = 86400.0]`: an action
+--- taken from a node: proposed (with the visit's trust label), decided,
+--- approved where policy asks — the run waits for the approval without a
+--- worker, a signal `approval:<id>` waking it — and executed once, each
+--- as a journaled call, so a run that resumes never proposes, asks or
+--- writes twice. Answers the ledger's result (JSON), an error of kind
+--- `park` while it waits (hand it back from the node), or of kind
+--- `approval` once the approval was rejected, expired or escalated
+fn act[ctx, d, a, rec, changes, why = '', seconds = 86400.0]
+    p = propose[d, a, rec, changes, why = why, tenant = ctx.tenant, workflow = ctx.workflow, run = ctx.run, trust = flow.trust_of[ctx], step_key = ctx.visit]
+    if not p.ok
+        return p
+    kept = flow.pinned[ctx, 'proposal:`ctx.visit`:`a.name`:`rec`', p]
+    id = str[json[kept].id]
+    dec = json[decide[d, kept]]
+    approved = false
+    if str[dec.decision] eq 'approve'
+        asked = ask_approval[d, kept, seconds = seconds, on_timeout = 'escalate']
+        got = flow.wait_signal[ctx, 'approval:`id`', timeout = seconds]
+        if not got.ok
+            return got
+        --- (the decision as the desk holds it, read as a journaled step: a
+        --- run replayed from its recording reads the recorded decision)
+        remember['actions/act/`id`', Pending[d, kept, false]]
+        st = flow.step[ctx, 'approval:`id`', _approval_now, id]
+        if not st.ok
+            return st
+        if st ne 'approved'
+            return error['action `id` was not approved (it is `st`)', 'approval']
+        approved = true
+    remember['actions/act/`id`', Pending[d, kept, approved]]
+    return flow.step[ctx, 'action:`a.name`', _act_step, id, once = false]
+
+struct Pending [d, p, approved]
+
+fn _approval_now[id]
+    pend = recall['actions/act/`id`', Pending[Desk['', '', [], '', [], 1, 0, 0, false, ''], '{}', false]]
+    return approval[pend.d, id].status
+
+fn _act_step[id]
+    pend = recall['actions/act/`id`', Pending[Desk['', '', [], '', [], 1, 0, 0, false, ''], '{}', false]]
+    return execute[pend.d, pend.p, approved = pend.approved]
+
+--- `answer_approval[rt, d, id, who, yes, remark = '']`: a person's vote, and
+--- the run waiting for it woken once it is decided
+fn answer_approval[rt, d, id, who, yes, remark = '']
+    a = vote[d, id, who, yes, remark = remark]
+    if not a.ok
+        return a
+    if a.status ne 'pending'
+        run = str[json[a.proposal].run]
+        if run ne ''
+            s = flow.signal[rt, run, 'approval:`id`', '{"status": `encode[a.status]`}', id = 'decided:`id`']
+    return a
+
+fn _scratch[name]
+    d = 'actions-test-`name`'
+    gone = rm[d]
+    return d
+
+--- a rule of the tests: a score is 0 to 100
+fn _score_in_range[change]
+    c = json[trim[change]]
+    if 'score' in c and (int[c.score] lt 0 or int[c.score] gt 100)
+        return 'a score is 0 to 100'
+    return ''
+
+--- a policy of the tests: a change of owner asks a person
+fn _owner_needs_a_person[f]
+    o = json[trim[f]]
+    for name in o.fields
+        if str[name] eq 'owner'
+            return 'approve'
+    return ''
+
+fn _desk_for[name, quorum = 1, shadow = false, cap = 0, cedar_rules = '']
+    root = _scratch[name]
+    c = crm['`root`/crm']
+    made = create_record[c, 'L1', 'lead', '{"name": "Ada", "score": 10, "owner": ""}']
+    return desk['`root`/desk', c, policies = [_owner_needs_a_person], approvers = ['ann', 'bob', 'cy'], quorum = quorum, shadow = shadow, cap = cap, cedar_rules = cedar_rules]
+
+test a_change_is_validated_previewed_and_written_once[]
+    d = _desk_for['once']
+    a = action['score_lead', 'lead', ['score', 'stage'], rules = [_score_in_range]]
+    bad_field = propose[d, a, 'L1', '{"owner": "x"}']
+    assert[not bad_field.ok]
+    assert[bad_field.reason eq 'action score_lead may not change owner (it may change ["score","stage"])']
+    bad_rule = propose[d, a, 'L1', '{"score": 140}']
+    assert[bad_rule.reason eq 'action score_lead refused by a rule: a score is 0 to 100']
+    p = propose[d, a, 'L1', '{"score": 70}', why = 'a big company']
+    o = json[p]
+    assert[str[o.preview[0].field] eq 'score']
+    assert[int[o.preview[0]['from']] eq 10]
+    assert[int[o.preview[0].to] eq 70]
+    assert[str[json[decide[d, p]].decision] eq 'allow']
+    r = json[execute[d, p]]
+    assert[str[r.state] eq 'verified']
+    assert[int[r.version] eq 2]
+    again = json[execute[d, p]]
+    assert[str[again.state] eq 'verified']
+    assert[len[history[d.crm, 'L1']] eq 2]
+    assert[int[json[record[d.crm, 'L1'].fields].score] eq 70]
+
+test an_approval_is_a_quorum_of_the_exact_change[]
+    d = _desk_for['approve', quorum = 2]
+    a = action['assign', 'lead', ['owner'], risk = 'medium']
+    p = propose[d, a, 'L1', '{"owner": "dana"}']
+    assert[str[json[decide[d, p]].decision] eq 'approve']
+    waiting = execute[d, p]
+    assert[not waiting.ok]
+    assert[waiting.kind eq 'approval']
+    id = str[json[p].id]
+    asked = ask_approval[d, p]
+    assert[asked.status eq 'pending']
+    stranger = vote[d, id, 'eve', true]
+    assert[not stranger.ok]
+    given = delegate[d, 'cy', 'eve']
+    v1 = vote[d, id, 'ann', true]
+    assert[v1.status eq 'pending']
+    twice = vote[d, id, 'ann', true]
+    assert[not twice.ok]
+    v2 = vote[d, id, 'eve', true]
+    assert[v2.status eq 'approved']
+    r = json[execute[d, p]]
+    assert[str[r.state] eq 'verified']
+
+test an_approval_does_not_carry_over_to_a_changed_record[]
+    d = _desk_for['stale']
+    a = action['assign', 'lead', ['owner'], risk = 'high']
+    p = propose[d, a, 'L1', '{"owner": "dana"}']
+    asked = ask_approval[d, p]
+    v = vote[d, str[json[p].id], 'bob', true]
+    moved = crm_write[d.crm, 'L1', 'lead', '{"score": 11}', '', 1, 'someone']
+    r = json[execute[d, p]]
+    assert[str[r.state] eq 'failed']
+    assert[starts[str[r.outcome], 'conflict: record L1 is at version 2']]
+
+test guards_refuse_and_shadow_mode_writes_nothing[]
+    d = _desk_for['guards']
+    a = action['score_lead', 'lead', ['score']]
+    k = kill[d, 'action:score_lead', why = 'a bad deploy']
+    p = propose[d, a, 'L1', '{"score": 20}']
+    r = json[execute[d, p]]
+    assert[str[r.state] eq 'refused']
+    assert[str[r.outcome] eq 'the kill switch action:score_lead is on: a bad deploy']
+    sh = _desk_for['shadow', shadow = true]
+    p2 = propose[sh, a, 'L1', '{"score": 20}']
+    r2 = json[execute[sh, p2]]
+    assert[str[r2.state] eq 'shadow']
+    assert[int[json[record[sh.crm, 'L1'].fields].score] eq 10]
+    capped = _desk_for['cap', cap = 1]
+    one = json[execute[capped, propose[capped, a, 'L1', '{"score": 21}']]]
+    two = json[execute[capped, propose[capped, a, 'L1', '{"score": 22}']]]
+    assert[str[one.state] eq 'verified']
+    assert[str[two.state] eq 'refused']
+
+test a_lost_answer_is_reconciled_not_written_twice[]
+    d = _desk_for['lost']
+    a = action['score_lead', 'lead', ['score']]
+    hurt = inject[d.crm, lose_answer = 1]
+    p = propose[d, a, 'L1', '{"score": 55}']
+    r = json[execute[d, p]]
+    assert[str[r.state] eq 'verified']
+    assert[len[history[d.crm, 'L1']] eq 2]
+    down = inject[d.crm, fail_next = 1]
+    p2 = propose[d, a, 'L1', '{"score": 56}']
+    r2 = json[execute[d, p2]]
+    assert[str[r2.state] eq 'failed']
+    assert[str[r2.outcome] eq '503: the CRM is unavailable']
+    undo = compensate[d, a, str[json[p].id]]
+    back = json[execute[d, undo]]
+    assert[str[back.state] eq 'verified']
+    assert[int[json[record[d.crm, 'L1'].fields].score] eq 10]
+
+test cedar_policy_decides_and_fails_closed[]
+    rules = 'permit(principal, action, resource) when { context.risk <= 1 };\npermit(principal, action, resource) when { context.risk <= 3 && context.approved };\nforbid(principal, action == Action::"assign", resource) when { context.has_untrusted_text } unless { context.approved };'
+    d = _desk_for['cedar', cedar_rules = rules]
+    low = action['score_lead', 'lead', ['score']]
+    assert[str[json[decide[d, propose[d, low, 'L1', '{"score": 30}']]].decision] eq 'allow']
+    owner = action['assign', 'lead', ['owner'], risk = 'medium']
+    told = json[decide[d, propose[d, owner, 'L1', '{"owner": "dana"}', trust = '{"trust": "untrusted", "sources": ["lookup:mail"]}']]]
+    assert[str[told.decision] eq 'approve']
+    broken = _desk_for['cedar-broken', cedar_rules = 'permit(principal, action, resource) when { context.nothing == 1 };']
+    assert[str[json[decide[broken, propose[broken, low, 'L1', '{"score": 31}']]].decision] eq 'deny']

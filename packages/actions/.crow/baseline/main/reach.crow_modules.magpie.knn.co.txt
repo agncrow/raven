@@ -1,0 +1,2 @@
+reach crow_modules/magpie/knn.co
+  files: canonical, exists, file, filesize, ls

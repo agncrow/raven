@@ -1,0 +1,63 @@
+--- a worker of tests/flow.py, in a process of its own, reaching the runs
+--- through a Magpie door; its arguments say what it does:
+--- `start <url> <run>`: the run of the workflow `squares` queued.
+--- `work <url> <me> <stall> <lease ms>`: the next due run claimed and
+--- driven to its end (waiting while another worker's lease runs). Its
+--- node makes three journaled steps; a step's effect is a file
+--- `effect-<me>-<k>`, what the journal guards. In step `stall` (0 for
+--- none) it writes `inside-<me>-<k>` once its effect is made and waits
+--- for a file `release`, as a slow call would: the driver kills it there.
+--- `status <url> <run>`: how the run stands, and its result.
+use flow
+
+fn _wait_for[path]
+    while not exists[path]
+        sleep[10]
+    return path
+
+struct Worker [me, stall]
+
+--- the step the journal guards: its effect a file, its answer k squared
+fn square[k]
+    w = recall['flow-test/worker', Worker['', 0]]
+    n = int[k]
+    made = write['effect-`w.me`-`n`', k]
+    if n eq w.stall
+        inside = write['inside-`w.me`-`n`', k]
+        waited = _wait_for['release']
+    return '`n * n`'
+
+fn squares[ctx, state]
+    a = flow.step[ctx, 'square', square, '1']
+    b = flow.step[ctx, 'square', square, '2']
+    c = flow.step[ctx, 'square', square, '3']
+    return '{"squares": [`a`, `b`, `c`]}'
+
+fn the_graph[]
+    g = flow.graph['squares']
+    g = flow.node[g, 'squares', squares]
+    g = flow.edge[g, 'start', 'squares']
+    return flow.edge[g, 'squares', 'end']
+
+given = args[]
+what = given[0]
+url = given[1]
+if what eq 'start'
+    rt = flow.open[url, graphs = [the_graph[]]]
+    r = flow.start[rt, 'squares', '{}', run = given[2]]
+    if r.ok
+        log['started `given[2]`']
+    else
+        log['start: `r.reason`']
+if what eq 'work'
+    remember['flow-test/worker', Worker[given[2], int[given[3]]]]
+    rt = flow.open[url, graphs = [the_graph[]], owner = given[2], lease_ms = int[given[4]]]
+    n = flow.work[rt, most = 1, idle = 60.0]
+    if n.ok
+        log['`given[2]`: drove `n` run']
+    else
+        log['`given[2]`: `n.reason`']
+if what eq 'status'
+    rt = flow.open[url, graphs = [the_graph[]]]
+    r = flow.get[rt, given[2]]
+    log['`r.status` `r.result`']

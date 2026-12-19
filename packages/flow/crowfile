@@ -1,0 +1,2 @@
+name = 'flow'
+deps = map[journal = 'github.com/agncrow/raven/packages/journal@v0.2.0', magpie = 'github.com/agncrow/magpie/packages/magpie@v0.1.4', llm = 'github.com/agncrow/raven/packages/llm@v0.2.0', routing = 'github.com/agncrow/raven/packages/routing@v0.2.0']

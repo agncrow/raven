@@ -1,0 +1,160 @@
+--- `raven`: the command line for a Raven deployment — what Honeyguide's
+--- `honeyguide` command does that needs no workflow's code: it reads and
+--- steers the journal, the action desk and memory, and it runs the
+--- evaluation gate on results. Starting runs and working them needs the
+--- graphs, so a program that registers them is its own worker
+--- (`flow.work[rt]`); every other command works on any journal.
+---
+---     crow run main.co -- <command> [arguments]
+---
+--- Commands:
+---   init <journal>                     make a journal
+---   runs <journal> [status] [tenant]   list runs
+---   show <journal> <run>               one run, its header and result
+---   events <journal> <run>             a run's journal entries
+---   trace <journal> <run> [json|otlp]  a run's calls, as a table or a format
+---   compare <a.json> <b.json>          where two exported traces diverge
+---   signal <journal> <run> <name> <payload> [id]
+---   cancel <journal> <run>             cancel a run
+---   retry <journal> <run>              queue a failed run again
+---   approvals <desk> <crm>             the approvals waiting for a person
+---   approve <desk> <crm> <journal> <id> <who> [yes|no]
+---   kill <desk> <crm> <scope> [why]    throw a kill switch (scope tenant:…, connector:…, workflow:…, action:…)
+---   unkill <desk> <crm> <scope>        put it back
+---   ledger <desk> <crm>                every action's newest ledger row
+---   reviews <memory>                   memory writes held for a person
+---   review <memory> <id> <who> [keep|drop]
+---   erase <memory> <subject>           remove everything about one person
+---   gate <result.json> <baseline.json> refuse a result worse than the baseline
+---   report <result.json> <out.html>    a result as one HTML page
+---   page <journal> <run> <out.html>    one run as one HTML page
+use flow, actions, context, evals
+
+fn usage_text[]
+    return 'raven <command> …: init, runs, show, events, trace, compare, signal, cancel, retry, approvals, approve, kill, unkill, ledger, reviews, review, erase, gate, report, page (see cli/main.co)'
+
+fn arg[a, i, default]
+    if i lt len[a]
+        return a[i]
+    return default
+
+fn need[a, n]
+    return len[a] gte n
+
+fn show_runs[rt, status, tenant]
+    rs = flow.runs[rt, status = status, tenant = tenant]
+    lines = []
+    for r in rs
+        lines = push[lines, '`r.run`  `r.workflow` v`r.version`  `r.status`  tenant `r.tenant`  priority `r.priority`']
+    if len[lines] eq 0
+        return 'no runs'
+    nl = '\n'
+    return join[lines, nl]
+
+fn show_trace[rt, run, form]
+    t = flow.trace[rt, run]
+    if form eq 'json'
+        return flow.trace_json[t]
+    if form eq 'otlp'
+        return flow.otlp[rt, run]
+    lines = []
+    for i in range[len[t.visit]]
+        lines = push[lines, '`str[t.visit[i]]`  `str[t.call_kind[i]]` `str[t.name[i]]`  `str[t.status[i]]`  attempt `str[t.attempt[i]]`']
+    nl = '\n'
+    return join[lines, nl]
+
+fn main[a]
+    if len[a] eq 0
+        return usage_text[]
+    cmd = a[0]
+    if cmd eq 'init' and need[a, 2]
+        rt = flow.open[a[1]]
+        if not rt.ok
+            return rt
+        return 'journal `a[1]` is ready'
+    if cmd eq 'runs' and need[a, 2]
+        return show_runs[flow.open[a[1]], arg[a, 2, ''], arg[a, 3, '']]
+    if cmd eq 'show' and need[a, 3]
+        r = flow.get[flow.open[a[1]], a[2]]
+        if not r.ok
+            return r
+        return '`r.run`: `r.workflow` v`r.version`, `r.status`, tenant `r.tenant`\ngiven: `r.given`\nresult: `r.result`\nmeta: `r.meta`'
+    if cmd eq 'events' and need[a, 3]
+        es = flow.events[flow.open[a[1]], a[2]]
+        return '`es`'
+    if cmd eq 'trace' and need[a, 3]
+        return show_trace[flow.open[a[1]], a[2], arg[a, 3, 'table']]
+    if cmd eq 'compare' and need[a, 3]
+        d = flow.first_divergence[read[a[1]], read[a[2]]]
+        if d eq ''
+            return 'the traces make the same calls with the same results'
+        return d
+    if cmd eq 'signal' and need[a, 5]
+        s = flow.signal[flow.open[a[1]], a[2], a[3], a[4], id = arg[a, 5, '']]
+        return 'signal `a[3]` sent to `a[2]`: `s`'
+    if cmd eq 'cancel' and need[a, 3]
+        return 'cancelled: `flow.cancel[flow.open[a[1]], a[2]]`'
+    if cmd eq 'retry' and need[a, 3]
+        return 'queued again: `flow.retry[flow.open[a[1]], a[2]]`'
+    if cmd eq 'approvals' and need[a, 3]
+        d = actions.desk[a[1], a[2]]
+        ps = actions.pending[d]
+        lines = []
+        for i in range[len[ps]]
+            p = json[str[ps.proposal[i]]]
+            lines = push[lines, '`str[ps.id[i]]`  `str[p.action]` on `str[p.record]`: `encode[p.preview]`']
+        if len[lines] eq 0
+            return 'nothing waits for a person'
+        nl = '\n'
+        return join[lines, nl]
+    if cmd eq 'approve' and need[a, 6]
+        d = actions.desk[a[1], a[2], approvers = [a[5]]]
+        yes = arg[a, 6, 'yes'] eq 'yes'
+        v = actions.answer_approval[flow.open[a[3]], d, a[4], a[5], yes]
+        if not v.ok
+            return v
+        return 'approval `a[4]` is `v.status`'
+    if cmd eq 'kill' and need[a, 4]
+        k = actions.kill[actions.desk[a[1], a[2]], a[3], why = arg[a, 4, '']]
+        return 'the kill switch `a[3]` is on'
+    if cmd eq 'unkill' and need[a, 4]
+        k = actions.kill[actions.desk[a[1], a[2]], a[3], on = false]
+        return 'the kill switch `a[3]` is off'
+    if cmd eq 'ledger' and need[a, 3]
+        l = actions.ledger[actions.desk[a[1], a[2]]]
+        lines = []
+        for i in range[len[l]]
+            lines = push[lines, '`str[l.id[i]]`  `str[l.action[i]]` `str[l.record[i]]`  `str[l.state[i]]`']
+        nl = '\n'
+        return join[lines, nl]
+    if cmd eq 'reviews' and need[a, 2]
+        rs = context.reviews[context.open[a[1]]]
+        lines = []
+        for i in range[len[rs]]
+            lines = push[lines, '`str[rs.id[i]]`  `str[rs.why[i]]`  `str[rs.proposal[i]]`']
+        if len[lines] eq 0
+            return 'no writes are held'
+        nl = '\n'
+        return join[lines, nl]
+    if cmd eq 'review' and need[a, 4]
+        keep = arg[a, 4, 'keep'] eq 'keep'
+        return context.review[context.open[a[1]], a[2], keep, a[3]]
+    if cmd eq 'erase' and need[a, 3]
+        n = context.erase[context.open[a[1]], a[2]]
+        return 'erased `n` rows about `a[2]`'
+    if cmd eq 'gate' and need[a, 3]
+        g = evals.gate[read[a[1]], a[2]]
+        return g
+    if cmd eq 'report' and need[a, 3]
+        w = write[a[2], evals.report_html[read[a[1]]]]
+        return 'wrote `a[2]`'
+    if cmd eq 'page' and need[a, 4]
+        w = write[a[3], evals.run_html[flow.open[a[1]], a[2]]]
+        return 'wrote `a[3]`'
+    return usage_text[]
+
+said = main[args[]]
+if said.ok
+    log[said]
+else
+    log['raven: `said.reason`']

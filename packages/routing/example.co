@@ -1,0 +1,66 @@
+--- routing at work: a catalog of three models that are scripted
+--- stand-ins, so nothing here needs a key. A request says what it needs
+--- (a region, a capability, a quality floor, a tenant), the router
+--- filters the catalog and scores what is left, and every answer says how
+--- it was routed. Then a model that fails falls back to the next, an
+--- answer that breaks its schema is refused, a rule answers without a
+--- model, the exact and semantic caches answer a question asked again, a
+--- cascade asks the small model first, a budget runs out, and the spend is
+--- kept in a Magpie ledger.
+use routing, llm
+
+models = '[{"id": "small", "provider": "scripted", "cost_in": 0.25, "cost_out": 1.25, "latency_ms": 300, "quality": 0.6, "can": ["tools", "json"], "regions": ["eu", "us"], "zero_retention": true}, {"id": "large", "provider": "scripted", "cost_in": 3.0, "cost_out": 15.0, "latency_ms": 1500, "quality": 0.9, "can": ["tools", "json", "vision"], "regions": ["us"]}, {"id": "acme-only", "provider": "scripted", "cost_in": 1.0, "cost_out": 5.0, "quality": 0.7, "can": ["json"], "tenants": ["acme"]}]'
+scripts = '{"small": ["{\\"name\\": \\"Ada\\"}", "cheap answer", "cheap again"], "large": [{"fail": "rate limit (429)"}, "dear answer", "dear again"], "acme-only": ["acme answer"]}'
+gone = rm['routing-example']
+c = routing.config[models, scripts = scripts, rules = '[{"match": "^ping$", "answer": "pong"}]', budgets = '{"beta": {"tokens": 120}}', ledger = 'routing-example', threshold = 0.8]
+done = routing.reset_health[]
+
+fn order_of[c, req]
+    e = json[routing.explain[c, req]]
+    names = for m in e['order']
+        str[m]
+    out = for m in e['left_out']
+        '`str[m[\'model\']]` (`str[m[\'why\']]`)'
+    return 'chosen in order `names`; left out `out`'
+
+log['tenant beta: `order_of[c, routing.request_of[llm.ask[\'hi\'], tenant = \'beta\']]`']
+log['data kept in the eu: `order_of[c, routing.request_of[llm.ask[\'hi\'], tenant = \'beta\', extra = \'"region": "eu"\']]`']
+log['needs vision: `order_of[c, routing.request_of[llm.ask[\'hi\'], tenant = \'beta\', extra = \'"needs": ["vision"]\']]`']
+log['quality 0.8 or more: `order_of[c, routing.request_of[llm.ask[\'hi\'], tenant = \'beta\', extra = \'"floor": 0.8\']]`']
+
+--- an answer held to a schema: the small model's JSON passes
+typed = json[routing.complete[c, routing.request_of[llm.ask['name?'], tenant = 'beta', extra = '"output_schema": {"type": "object", "required": ["name"]}']]]
+log['typed answer from `str[typed[\'model\']]`: `str[typed[\'text\']]`']
+
+--- the large model is rate limited: it cools down, and a request pinned
+--- to it fails while one free to move goes elsewhere
+pinned = routing.complete[c, routing.request_of[llm.ask['you, large'], tenant = 'beta', extra = '"pinned": "large"']]
+log['pinned to large: `pinned.reason`']
+log['large cooling down: `json[routing.health[\'large\']][\'cooling\']`']
+
+--- a rule answers without a model; a question asked again is answered
+--- from the exact cache, one asked a little differently from the
+--- semantic cache; a cascade asks the small model first
+p = json[routing.complete[c, routing.request_of[llm.ask['ping'], tenant = 'beta']]]
+log['ping: `str[p[\'text\']]` from `str[p[\'model\']]`']
+a = json[routing.complete[c, routing.request_of[llm.ask['what is the capital of France'], tenant = 'beta'], cascade = true]]
+log['cascade: `str[a[\'text\']]` from `str[a[\'model\']]`']
+again = json[routing.complete[c, routing.request_of[llm.ask['what is the capital of France'], tenant = 'beta']]]
+log['asked again: from the `str[again[\'route_note\'][\'cache\']]` cache']
+near = json[routing.complete[c, routing.request_of[llm.ask['what is the capital of France?'], system = 'be brief', tenant = 'beta']]]
+log['asked a little differently: from the `str[near[\'route_note\'][\'cache\']]` cache']
+
+--- the tenant's budget of tokens runs out
+s = routing.spent[c, 'beta']
+log['beta has spent `s.tokens` tokens']
+more = routing.complete[c, routing.request_of[llm.ask['a question long enough to cost tokens and spend the budget entirely'], tenant = 'beta']]
+over = routing.complete[c, routing.request_of[llm.ask['and one more question after the budget is gone'], tenant = 'beta']]
+log['over budget: `over.reason` (`routing.classify[over.reason]`)']
+
+--- quality measured by evaluations, used by its Wilson interval (the
+--- large model's cool-down over)
+healed = routing.reset_health[]
+recorded = routing.record_quality['small', 'triage', 2, 10]
+log['small passed 2 of 10 triage cases: at least `round[routing.wilson_low[2, 10] * 100.0] / 100.0` at 95%']
+log['triage with a floor of 0.5: `order_of[c, routing.request_of[llm.ask[\'hi\'], task = \'triage\', tenant = \'gamma\', extra = \'"floor": 0.5\']]`']
+gone = rm['routing-example']

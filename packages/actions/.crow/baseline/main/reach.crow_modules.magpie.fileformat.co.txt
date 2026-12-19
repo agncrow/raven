@@ -1,0 +1,2 @@
+reach crow_modules/magpie/fileformat.co
+  files: file, filesize

@@ -1,0 +1,9 @@
+--- the door of tests/flow.py: every log under `store/` served over
+--- HTTP on the port given, so that workers in other processes reach one
+--- journal (`http://127.0.0.1:<port>/runs`) — a log has one writing
+--- process, and this is it
+use magpie
+
+given = args[]
+served = magpie.door['store', int[given[0]]]
+log[served]

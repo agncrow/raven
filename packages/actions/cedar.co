@@ -1,0 +1,506 @@
+--- `use cedar`: the part of Cedar a desk's policy needs, evaluated in
+--- Crow — `permit` and `forbid` policies, each with its scope (principal,
+--- action and resource, any or `==` an entity, `in` a list of entities)
+--- and its `when` and `unless` conditions over `context`, `principal`,
+--- `action` and `resource`: `&&`, `||`, `!`, `==`, `!=`, `<`, `<=`, `>`,
+--- `>=`, `in`, `.contains(…)`, `.containsAny(…)`, `.containsAll(…)`, `has`,
+--- ints, text, truths, entities (`User::"ann"`) and sets (`[…]`). As in
+--- Cedar a request is allowed where some `permit` holds and no `forbid`
+--- does, and denied by default. Where Cedar skips a policy that cannot be
+--- evaluated (an attribute the context lacks), this answers an error: a
+--- skipped `forbid` would let a write through, so the desk denies on it.
+--- Values are carried as JSON text, an entity as `{"entity": "User::\"ann\""}`.
+
+--- a token: its sort (`word`, `int`, `text`, `sym`) and its text
+struct Tok [sort, text]
+
+--- a value read so far and where the reading stopped
+struct Read [value, pos]
+
+fn _is_word_char[c]
+    return matches[c, '^[A-Za-z0-9_]$']
+
+fn _is_digit[c]
+    return matches[c, '^[0-9]$']
+
+--- `tokens[src]`: the policy text as tokens (comments `//` to the end of a
+--- line are dropped); an error where a character is not Cedar's
+fn tokens[src]
+    out = []
+    i = 0
+    n = len[src]
+    while i lt n
+        c = slice[src, i, i + 1]
+        two = slice[src, i, min[i + 2, n]]
+        if c eq ' ' or c eq '\n' or c eq '\t' or c eq '\r'
+            i = i + 1
+        else if two eq '//'
+            while i lt n and slice[src, i, i + 1] ne '\n'
+                i = i + 1
+        else if c eq '"'
+            j = i + 1
+            buf = ''
+            while j lt n and slice[src, j, j + 1] ne '"'
+                ch = slice[src, j, j + 1]
+                if ch eq '\\' and j + 1 lt n
+                    j = j + 1
+                    ch = slice[src, j, j + 1]
+                buf = '`buf``ch`'
+                j = j + 1
+            if j gte n
+                return error['cedar: a text is not closed', 'cedar']
+            out = push[out, Tok['text', buf]]
+            i = j + 1
+        else if _is_digit[c]
+            j = i
+            while j lt n and _is_digit[slice[src, j, j + 1]]
+                j = j + 1
+            out = push[out, Tok['int', slice[src, i, j]]]
+            i = j
+        else if _is_word_char[c]
+            j = i
+            while j lt n and _is_word_char[slice[src, j, j + 1]]
+                j = j + 1
+            out = push[out, Tok['word', slice[src, i, j]]]
+            i = j
+        else if two eq '==' or two eq '!=' or two eq '<=' or two eq '>=' or two eq '&&' or two eq '||' or two eq '::'
+            out = push[out, Tok['sym', two]]
+            i = i + 2
+        else if c in ['(', ')', '{', '}', '[', ']', ',', ';', '.', '<', '>', '!', '-']
+            out = push[out, Tok['sym', c]]
+            i = i + 1
+        else
+            return error['cedar: \'`c`\' is not a character of a policy', 'cedar']
+    return out
+
+fn _at[ts, pos]
+    if pos lt len[ts]
+        return ts[pos]
+    return Tok['end', '']
+
+fn _expect[ts, pos, text]
+    t = _at[ts, pos]
+    if t.text ne text
+        return error['cedar: `text` expected, and the policy has \'`t.text`\'', 'cedar']
+    return pos + 1
+
+fn _entity_json[name]
+    return '{"entity": `encode[name]`}'
+
+--- an entity written `Type::"id"` (the type may be a path `A::B`), from
+--- the word at `pos`
+fn _entity_at[ts, pos]
+    t = _at[ts, pos]
+    if t.sort ne 'word'
+        return error['cedar: an entity expected, and the policy has \'`t.text`\'', 'cedar']
+    name = t.text
+    p = pos + 1
+    going = true
+    while going
+        if _at[ts, p].text eq '::'
+            nxt = _at[ts, p + 1]
+            if nxt.sort eq 'text'
+                name = '`name`::"`nxt.text`"'
+                return Read[_entity_json[name], p + 2]
+            if nxt.sort eq 'word'
+                name = '`name`::`nxt.text`'
+                p = p + 2
+            else
+                return error['cedar: an entity\'s id is a text', 'cedar']
+        else
+            going = false
+    return error['cedar: `name` is not an entity (Type::"id")', 'cedar']
+
+--- a request's parts as the evaluation reads them: `principal`, `action`
+--- and `resource` entities as JSON, `context` a JSON object
+struct Request [principal, action, resource, context]
+
+fn _truth[v]
+    j = json[v]
+    if not j.ok
+        return error['cedar: `v` is not a truth', 'cedar']
+    t = str[j]
+    if t eq 'true'
+        return true
+    if t eq 'false'
+        return false
+    return error['cedar: `v` is not a truth', 'cedar']
+
+fn _number[v]
+    if not matches[v, '^-?[0-9]+$']
+        return error['cedar: `v` is not a number', 'cedar']
+    return int[v]
+
+--- a list's items, each as JSON text
+fn _items[v]
+    j = json[v]
+    if not j.ok or not starts[trim[v], '[']
+        return error['cedar: `v` is not a set', 'cedar']
+    out = []
+    for x in j
+        out = push[out, encode[x]]
+    return out
+
+fn _same[a, b]
+    return encode[json[a]] eq encode[json[b]]
+
+--- `primary`: a literal, a variable and its attributes, a set, or a
+--- parenthesised expression, each followed by its method calls
+fn _primary[ts, pos, r]
+    t = _at[ts, pos]
+    base = Read['', pos]
+    if t.sort eq 'int'
+        base = Read[t.text, pos + 1]
+    else if t.sort eq 'text'
+        base = Read[encode[t.text], pos + 1]
+    else if t.text eq '-' and _at[ts, pos + 1].sort eq 'int'
+        base = Read['-`_at[ts, pos + 1].text`', pos + 2]
+    else if t.text eq '('
+        inner = _expr[ts, pos + 1, r]
+        if not inner.ok
+            return inner
+        close = _expect[ts, inner.pos, ')']
+        if not close.ok
+            return close
+        base = Read[inner.value, close]
+    else if t.text eq '['
+        p = pos + 1
+        parts = []
+        while _at[ts, p].text ne ']'
+            item = _expr[ts, p, r]
+            if not item.ok
+                return item
+            parts = push[parts, item.value]
+            p = item.pos
+            if _at[ts, p].text eq ','
+                p = p + 1
+            else if _at[ts, p].text ne ']'
+                return error['cedar: , or ] expected in a set', 'cedar']
+        sep = ', '
+        base = Read['[`join[parts, sep]`]', p + 1]
+    else if t.text eq 'true' or t.text eq 'false'
+        base = Read[t.text, pos + 1]
+    else if t.text eq 'context'
+        base = Read[r.context, pos + 1]
+    else if t.text eq 'principal'
+        base = Read[r.principal, pos + 1]
+    else if t.text eq 'action'
+        base = Read[r.action, pos + 1]
+    else if t.text eq 'resource'
+        base = Read[r.resource, pos + 1]
+    else if t.sort eq 'word' and _at[ts, pos + 1].text eq '::'
+        e = _entity_at[ts, pos]
+        if not e.ok
+            return e
+        base = e
+    else
+        return error['cedar: a value expected, and the policy has \'`t.text`\'', 'cedar']
+    return _postfix[ts, base, r]
+
+--- attributes (`.name`) and methods (`.contains(x)`) after a value
+fn _postfix[ts, base, r]
+    v = base.value
+    p = base.pos
+    while _at[ts, p].text eq '.'
+        name = _at[ts, p + 1].text
+        if _at[ts, p + 2].text eq '('
+            arg = _expr[ts, p + 3, r]
+            if not arg.ok
+                return arg
+            close = _expect[ts, arg.pos, ')']
+            if not close.ok
+                return close
+            items = _items[v]
+            if not items.ok
+                return items
+            if name eq 'contains'
+                found = false
+                for x in items
+                    if _same[x, arg.value]
+                        found = true
+                v = '`found`'
+            else if name eq 'containsAny' or name eq 'containsAll'
+                wanted = _items[arg.value]
+                if not wanted.ok
+                    return wanted
+                hits = 0
+                for w in wanted
+                    has_it = false
+                    for x in items
+                        if _same[x, w]
+                            has_it = true
+                    if has_it
+                        hits = hits + 1
+                if name eq 'containsAny'
+                    v = '`hits gt 0`'
+                else
+                    v = '`hits eq len[wanted]`'
+            else
+                return error['cedar: no method `name`', 'cedar']
+            p = close
+        else
+            j = json[v]
+            if not j.ok or not starts[trim[v], '{']
+                return error['cedar: `name` read of a value that has no attributes', 'cedar']
+            got = j[name]
+            if not got.ok
+                return error['cedar: evaluation error: the value has no attribute `name`', 'cedar']
+            v = encode[got]
+            p = p + 2
+    return Read[v, p]
+
+--- `unary`: `!` a unary, or a primary
+fn _unary[ts, pos, r]
+    if _at[ts, pos].text eq '!'
+        inner = _unary[ts, pos + 1, r]
+        if not inner.ok
+            return inner
+        b = _truth[inner.value]
+        if not b.ok
+            return b
+        return Read['`not b`', inner.pos]
+    return _primary[ts, pos, r]
+
+--- `has`: whether a record holds an attribute (`context has flags`)
+fn _relation[ts, pos, r]
+    left = _unary[ts, pos, r]
+    if not left.ok
+        return left
+    op = _at[ts, left.pos].text
+    if op eq 'has'
+        name = _at[ts, left.pos + 1].text
+        j = json[left.value]
+        held = false
+        if j.ok and starts[trim[left.value], '{']
+            held = j[name].ok
+        return Read['`held`', left.pos + 2]
+    if op in ['==', '!=', '<', '<=', '>', '>=', 'in']
+        right = _unary[ts, left.pos + 1, r]
+        if not right.ok
+            return right
+        a = left.value
+        b = right.value
+        if op eq '=='
+            return Read['`_same[a, b]`', right.pos]
+        if op eq '!='
+            return Read['`not _same[a, b]`', right.pos]
+        if op eq 'in'
+            if starts[trim[b], '[']
+                items = _items[b]
+                if not items.ok
+                    return items
+                found = false
+                for x in items
+                    if _same[x, a]
+                        found = true
+                return Read['`found`', right.pos]
+            return Read['`_same[a, b]`', right.pos]
+        x = _number[a]
+        if not x.ok
+            return x
+        y = _number[b]
+        if not y.ok
+            return y
+        holds = false
+        if op eq '<'
+            holds = x lt y
+        if op eq '<='
+            holds = x lte y
+        if op eq '>'
+            holds = x gt y
+        if op eq '>='
+            holds = x gte y
+        return Read['`holds`', right.pos]
+    return left
+
+fn _and[ts, pos, r]
+    left = _relation[ts, pos, r]
+    if not left.ok
+        return left
+    v = left.value
+    p = left.pos
+    while _at[ts, p].text eq '&&'
+        right = _relation[ts, p + 1, r]
+        if not right.ok
+            return right
+        a = _truth[v]
+        if not a.ok
+            return a
+        b = _truth[right.value]
+        if not b.ok
+            return b
+        v = '`a and b`'
+        p = right.pos
+    return Read[v, p]
+
+--- `expr`: the whole of a condition, `||` binding loosest
+fn _expr[ts, pos, r]
+    left = _and[ts, pos, r]
+    if not left.ok
+        return left
+    v = left.value
+    p = left.pos
+    while _at[ts, p].text eq '||'
+        right = _and[ts, p + 1, r]
+        if not right.ok
+            return right
+        a = _truth[v]
+        if not a.ok
+            return a
+        b = _truth[right.value]
+        if not b.ok
+            return b
+        v = '`a or b`'
+        p = right.pos
+    return Read[v, p]
+
+--- one part of a policy's scope: `principal`, `principal == User::"a"`,
+--- `action in [Action::"a", Action::"b"]`; answers whether the request's
+--- part matches, and where the reading stopped
+fn _scope_part[ts, pos, word, given]
+    p = _expect[ts, pos, word]
+    if not p.ok
+        return p
+    op = _at[ts, p].text
+    if op eq '=='
+        e = _entity_at[ts, p + 1]
+        if not e.ok
+            return e
+        return Read['`_same[e.value, given]`', e.pos]
+    if op eq 'in'
+        if _at[ts, p + 1].text eq '['
+            q = p + 2
+            found = false
+            while _at[ts, q].text ne ']'
+                e = _entity_at[ts, q]
+                if not e.ok
+                    return e
+                if _same[e.value, given]
+                    found = true
+                q = e.pos
+                if _at[ts, q].text eq ','
+                    q = q + 1
+            return Read['`found`', q + 1]
+        e = _entity_at[ts, p + 1]
+        if not e.ok
+            return e
+        return Read['`_same[e.value, given]`', e.pos]
+    return Read['true', p]
+
+--- one decision: each policy's effect and whether it held
+struct Held [effect, held, index]
+
+--- `policies[src, r]`: each policy of `src` for request `r`: its effect,
+--- whether its scope and conditions held, and its place (from 0); an
+--- error where the text is not a policy or a condition cannot be read
+fn policies[src, r]
+    ts = tokens[src]
+    if not ts.ok
+        return ts
+    out = []
+    p = 0
+    k = 0
+    while p lt len[ts]
+        effect = _at[ts, p].text
+        if effect ne 'permit' and effect ne 'forbid'
+            return error['cedar: a policy starts with permit or forbid, and this one with \'`effect`\'', 'cedar']
+        q = _expect[ts, p + 1, '(']
+        if not q.ok
+            return q
+        a = _scope_part[ts, q, 'principal', r.principal]
+        if not a.ok
+            return a
+        q2 = _expect[ts, a.pos, ',']
+        if not q2.ok
+            return q2
+        b = _scope_part[ts, q2, 'action', r.action]
+        if not b.ok
+            return b
+        q3 = _expect[ts, b.pos, ',']
+        if not q3.ok
+            return q3
+        c = _scope_part[ts, q3, 'resource', r.resource]
+        if not c.ok
+            return c
+        q4 = _expect[ts, c.pos, ')']
+        if not q4.ok
+            return q4
+        held = a.value eq 'true' and b.value eq 'true' and c.value eq 'true'
+        p = q4
+        while _at[ts, p].text eq 'when' or _at[ts, p].text eq 'unless'
+            kind = _at[ts, p].text
+            o = _expect[ts, p + 1, '{']
+            if not o.ok
+                return o
+            cond = _expr[ts, o, r]
+            if not cond.ok
+                return cond
+            closed = _expect[ts, cond.pos, '}']
+            if not closed.ok
+                return closed
+            truth = _truth[cond.value]
+            if not truth.ok
+                return truth
+            if kind eq 'when' and not truth
+                held = false
+            if kind eq 'unless' and truth
+                held = false
+            p = closed
+        semi = _expect[ts, p, ';']
+        if not semi.ok
+            return semi
+        out = push[out, Held[effect, held, k]]
+        k = k + 1
+        p = semi
+    return out
+
+--- `authorized[src, principal, action, resource, context]`: Cedar's
+--- answer for one request — `allow` where a permit holds and no forbid
+--- does, else `deny` — with the policies that decided it, as JSON
+--- `{"decision": …, "reasons": ["policy0", …]}`; the entities are written
+--- `Type::"id"` text (`User::"ann"`) and the context is a JSON object.
+--- An error where a policy cannot be read or evaluated
+fn authorized[src, principal, action, resource, context]
+    r = Request[_entity_json[principal], _entity_json[action], _entity_json[resource], context]
+    held = policies[src, r]
+    if not held.ok
+        return held
+    forbids = []
+    permits = []
+    for h in held
+        if h.held and h.effect eq 'forbid'
+            forbids = push[forbids, 'policy`h.index`']
+        if h.held and h.effect eq 'permit'
+            permits = push[permits, 'policy`h.index`']
+    if len[forbids] gt 0
+        return '{"decision": "deny", "reasons": `encode[forbids]`}'
+    if len[permits] gt 0
+        return '{"decision": "allow", "reasons": `encode[permits]`}'
+    return '{"decision": "deny", "reasons": []}'
+
+test cedar_permits_forbids_and_denies_by_default[]
+    src = 'permit(principal, action, resource) when { context.risk <= 1 };\npermit(principal, action == Action::"assign_owner", resource) when { context.risk == 2 && !context.has_untrusted_text };\npermit(principal, action, resource) when { context.risk <= 3 && context.approved };\nforbid(principal, action, resource) when { context.flags.contains("injection_suspected") } unless { context.approved };'
+    low = json[authorized[src, 'User::"ann"', 'Action::"score_lead"', 'Record::"lead/L1"', '{"risk": 1, "approved": false, "has_untrusted_text": false, "flags": []}']]
+    assert[str[low.decision] eq 'allow']
+    assert[str[low.reasons[0]] eq 'policy0']
+    medium = json[authorized[src, 'User::"ann"', 'Action::"assign_owner"', 'Record::"lead/L1"', '{"risk": 2, "approved": false, "has_untrusted_text": false, "flags": []}']]
+    assert[str[medium.decision] eq 'allow']
+    other = json[authorized[src, 'User::"ann"', 'Action::"set_stage"', 'Record::"lead/L1"', '{"risk": 2, "approved": false, "has_untrusted_text": false, "flags": []}']]
+    assert[str[other.decision] eq 'deny']
+    tainted = json[authorized[src, 'User::"ann"', 'Action::"score_lead"', 'Record::"lead/L1"', '{"risk": 1, "approved": false, "has_untrusted_text": true, "flags": ["injection_suspected"]}']]
+    assert[str[tainted.decision] eq 'deny']
+    assert[str[tainted.reasons[0]] eq 'policy3']
+    approved = json[authorized[src, 'User::"ann"', 'Action::"score_lead"', 'Record::"lead/L1"', '{"risk": 3, "approved": true, "has_untrusted_text": true, "flags": ["injection_suspected"]}']]
+    assert[str[approved.decision] eq 'allow']
+
+test cedar_reads_scopes_sets_and_refuses_what_it_cannot_evaluate[]
+    src = 'permit(principal in [User::"ann", User::"cy"], action in [Action::"a", Action::"b"], resource) when { context.roles.containsAny(["sales", "ops"]) && context has tenant };'
+    yes = json[authorized[src, 'User::"cy"', 'Action::"b"', 'Record::"x"', '{"roles": ["ops"], "tenant": "acme"}']]
+    assert[str[yes.decision] eq 'allow']
+    who = json[authorized[src, 'User::"eve"', 'Action::"b"', 'Record::"x"', '{"roles": ["ops"], "tenant": "acme"}']]
+    assert[str[who.decision] eq 'deny']
+    missing = authorized['forbid(principal, action, resource) when { context.nothing == 1 };', 'User::"a"', 'Action::"a"', 'Record::"x"', '{}']
+    assert[not missing.ok]
+    assert[ends[missing.reason, 'has no attribute nothing']]
+    bad = authorized['allow(principal, action, resource);', 'User::"a"', 'Action::"a"', 'Record::"x"', '{}']
+    assert[not bad.ok]

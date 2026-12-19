@@ -1,0 +1,3 @@
+reach crow_modules/llm/main.co
+  network: request
+  process: env

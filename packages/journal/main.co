@@ -23,7 +23,37 @@ use frame
 --- as this worker last wrote it (the snapshot every write is checked
 --- against), `seq` the next sequence to write, `until` when the lease runs
 --- out (milliseconds since the epoch) and `given` the run's input
-struct Lease [dir, run, owner, token, fence, seq, until, given]
+struct Lease [dir, run, owner, token, fence, seq, until, given, meta]
+
+--- an entry to write with others in one commit (`write`): what happened,
+--- the node visit it belongs to (empty for one of the whole run), the
+--- call's place in the visit (0 for no call), what was called, and the
+--- details
+struct Entry [event, visit, call, name, payload]
+
+--- the statuses a run ends in: none of them is claimed again
+fn ended_statuses[]
+    return ['done', 'failed', 'completed', 'cancelled', 'stopped', 'escalated']
+
+--- the commits this process made to a journal in a folder
+struct Writes [n]
+
+--- a commit counted: every 128th this process makes to a journal in a
+--- folder folds the log's batches into its segments (`magpie.merge`), so
+--- a read of a run looks in a few sorted files, not in one file per write
+--- (a journal read every batch: its runs had slowed as it grew, five
+--- seconds a run after a thousand writes). Every read here is of the
+--- latest version of a key, which a merge keeps. A door's journal is
+--- folded by the process that serves it
+fn _written[dir]
+    if starts[dir, 'http://'] or starts[dir, 'https://']
+        return 0
+    w = recall['journal/writes/`dir`', Writes[0]]
+    n = w.n + 1
+    remember['journal/writes/`dir`', Writes[n]]
+    if n % 128 eq 0
+        folded = magpie.merge[dir]
+    return n
 
 --- the log's keys: a run's rows by run, then sequence
 fn _keys[]
@@ -34,8 +64,8 @@ fn _now_ms[]
     return int[float[now[]] * 1000.0]
 
 --- one row of the log: an entry, or a version of a run's header
-fn _row[run, seq, event, call, name, payload, owner, token, until, status]
-    return frame.new[run = [run], seq = [seq], event = [event], call = [call], name = [name], payload = [payload], owner = [owner], token = [token], until = [until], status = [status], at = [_now_ms[]]]
+fn _row[run, seq, event, call, name, payload, owner, token, until, status, visit = '', meta = '', wake = 0]
+    return frame.new[run = [run], seq = [seq], event = [event], visit = [visit], call = [call], name = [name], payload = [payload], owner = [owner], token = [token], until = [until], status = [status], meta = [meta], wake = [wake], at = [_now_ms[]]]
 
 --- a write the log refused, as the journal says it: a conflict on the
 --- run's header is the lease lost (another worker took the run over);
@@ -61,9 +91,10 @@ fn prepare[dir]
 --- `create[dir, run, given]`: a run queued, `given` its input (JSON, or
 --- any text); answers where its header was written. Refused where the
 --- journal holds the run already
-fn create[dir, run, given]
-    row = _row[run, 0, 'run.created', 0, '', given, '', 0, 0, 'queued']
+fn create[dir, run, given, meta = '{}', wake = 0]
+    row = _row[run, 0, 'run.created', 0, '', given, '', 0, 0, 'queued', meta = meta, wake = wake]
     at = magpie.commit[dir, row, seen = -1, columns = _keys[], equal = [run, '0']]
+    wrote = _written[dir]
     if not at.ok
         if starts[at.reason, 'conflict:']
             return error['the journal holds a run named `run` already', 'journal']
@@ -80,30 +111,41 @@ fn status_of[dir, run]
         return error[h.reason, 'journal']
     return h
 
---- `take[dir, h, owner, ms]`: the run whose header is `h` (as `status_of`
+--- `take[dir, h, owner, ms, clock = 0]`: the run whose header is `h` (as `status_of`
 --- answered it) claimed by `owner` for `ms` milliseconds, where it is
 --- queued, its lease has run out or `owner` holds it already. Answers the
 --- lease, the fence of every later write; refused (an error of kind
 --- 'journal') where the run has ended, another worker's lease is still
 --- running, or another worker claimed the run after `h` was read
-fn take[dir, h, owner, ms]
+fn take[dir, h, owner, ms, clock = 0]
     if len[h] eq 0
         return error['the journal holds no such run', 'journal']
     run = str[h.run[0]]
     status = str[h.status[0]]
     holder = str[h.owner[0]]
     until = int[h.until[0]]
-    clock = _now_ms[]
-    if status eq 'done' or status eq 'failed'
+    wake = int[h.wake[0]]
+    real = _now_ms[]
+    if clock eq 0
+        clock = real
+    if status in ended_statuses[]
         return error['run `run` has ended: `status`', 'journal']
-    if status eq 'running' and holder ne owner and until gt clock
-        left = until - clock
+    if status eq 'running' and holder ne owner and until gt real
+        left = until - real
         return error['run `run` is held by `holder` for `left` ms more', 'journal']
+    if status eq 'waiting' and wake gt clock
+        left = wake - clock
+        return error['run `run` is waiting for `left` ms more', 'journal']
+    if status eq 'queued' and wake gt clock
+        left = wake - clock
+        return error['run `run` starts in `left` ms', 'journal']
     token = int[h.token[0]] + 1
     given = str[h.payload[0]]
-    lease_end = clock + ms
-    row = _row[run, 0, 'run.claimed', 0, '', given, owner, token, lease_end, 'running']
+    meta = str[h.meta[0]]
+    lease_end = real + ms
+    row = _row[run, 0, 'run.claimed', 0, '', given, owner, token, lease_end, 'running', meta = meta]
     at = magpie.commit[dir, row, seen = int[h._pos[0]], columns = _keys[], equal = [run, '0']]
+    wrote = _written[dir]
     if not at.ok
         if starts[at.reason, 'conflict:']
             return error['run `run` was claimed by another worker first', 'journal']
@@ -116,39 +158,65 @@ fn take[dir, h, owner, ms]
     following = 1
     if len[f] gt 0
         following = int[f.seq[len[f] - 1]] + 1
-    return Lease[dir, run, owner, token, at, following, lease_end, given]
+    return Lease[dir, run, owner, token, at, following, lease_end, given, meta]
 
 --- `claim[dir, run, owner, ms]`: `take` of the run's header as it stands
-fn claim[dir, run, owner, ms]
+fn claim[dir, run, owner, ms, clock = 0]
     h = status_of[dir, run]
     if not h.ok
         return h
-    return take[dir, h, owner, ms]
+    return take[dir, h, owner, ms, clock = clock]
 
 --- `beat[l, ms]`: the lease renewed for `ms` milliseconds from now;
 --- refused where another worker took the run over
 fn beat[l, ms]
     lease_end = _now_ms[] + ms
-    row = _row[l.run, 0, 'run.beat', 0, '', l.given, l.owner, l.token, lease_end, 'running']
+    row = _row[l.run, 0, 'run.beat', 0, '', l.given, l.owner, l.token, lease_end, 'running', meta = l.meta]
     at = magpie.commit[l.dir, row, seen = l.fence, columns = _keys[], equal = [l.run, '0']]
+    wrote = _written[l.dir]
     if not at.ok
         return _lost[l, at.reason]
-    return Lease[l.dir, l.run, l.owner, l.token, at, l.seq, lease_end, l.given]
+    return Lease[l.dir, l.run, l.owner, l.token, at, l.seq, lease_end, l.given, l.meta]
 
---- `append[l, event, call, name, payload]`: an entry written under the
---- lease's fence — `call` the call's place in the run, counted from 1 (0
---- for an entry of no call), `name` what was called; answers the lease
---- with its next sequence. Refused where another worker took the run over
-fn append[l, event, call, name, payload]
-    row = _row[l.run, l.seq, event, call, name, payload, l.owner, l.token, 0, '']
+--- `append[l, event, call, name, payload, visit = '']`: an entry written
+--- under the lease's fence — `call` the call's place in the run (or in its
+--- visit), counted from 1 (0 for an entry of no call), `name` what was
+--- called, `visit` the node visit it belongs to; answers the lease with
+--- its next sequence. Refused where another worker took the run over
+fn append[l, event, call, name, payload, visit = '']
+    row = _row[l.run, l.seq, event, call, name, payload, l.owner, l.token, 0, '', visit = visit]
     at = magpie.commit[l.dir, row, seen = l.fence, columns = _keys[], equal = [l.run, '0']]
+    wrote = _written[l.dir]
     if not at.ok
         return _lost[l, at.reason]
-    return Lease[l.dir, l.run, l.owner, l.token, l.fence, l.seq + 1, l.until, l.given]
+    return Lease[l.dir, l.run, l.owner, l.token, l.fence, l.seq + 1, l.until, l.given, l.meta]
+
+--- the entries as rows of the log, from the lease's next sequence on
+fn _rows_of[l, es]
+    parts = []
+    k = 0
+    for e in es
+        parts = push[parts, _row[l.run, l.seq + k, e.event, e.call, e.name, e.payload, l.owner, l.token, 0, '', visit = e.visit]]
+        k = k + 1
+    return parts
+
+--- `write[l, es]`: the entries (a list of `Entry`) written under the
+--- lease's fence as ONE commit, in their order; answers the lease with its
+--- next sequence (the lease as it was for no entries). Refused, writing
+--- none of them, where another worker took the run over
+fn write[l, es]
+    if len[es] eq 0
+        return l
+    rows = frame.stack[_rows_of[l, es]]
+    at = magpie.commit[l.dir, rows, seen = l.fence, columns = _keys[], equal = [l.run, '0']]
+    wrote = _written[l.dir]
+    if not at.ok
+        return _lost[l, at.reason]
+    return Lease[l.dir, l.run, l.owner, l.token, l.fence, l.seq + len[es], l.until, l.given, l.meta]
 
 --- `entries[dir, run]`: the run's entries, every row of it but its
 --- header, in the order they were written, as a frame (`seq`, `event`,
---- `call`, `name`, `payload`, `owner`, `token`, `at`, `_pos`)
+--- `visit`, `call`, `name`, `payload`, `owner`, `token`, `at`, `_pos`)
 fn entries[dir, run]
     rows = magpie.latest[dir, lo = run, hi = run]
     if not rows.ok
@@ -178,6 +246,36 @@ fn result_of[f, k, name]
         return error['failed: `why`', 'journal']
     return error['started', 'journal']
 
+--- `close[l, es, status, payload, wake = 0, meta = '']`: the entries and
+--- the run's header with a new `status` as ONE commit — the header last —
+--- and the lease let go: `waiting` (a timer or a signal: the run is
+--- claimed again once `wake`, milliseconds since the epoch, has passed, or
+--- once something wakes it: `poke`), `queued` (another worker may take it
+--- now, or from `wake`), or one of the statuses a run ends in. `payload`
+--- is the run's result where it ends, and `meta`, where given, replaces
+--- the header's. Answers the lease as it ends: its fence the header
+--- written. Refused where another worker took the run over
+fn close[l, es, status, payload, wake = 0, meta = '']
+    if status ne 'waiting' and status ne 'queued' and status not in ended_statuses[]
+        return error['a run is closed waiting, queued or ended, not `status`', 'journal']
+    kept = l.meta
+    if meta ne ''
+        kept = meta
+    rows = _rows_of[l, es]
+    if status in ended_statuses[]
+        event = 'run.completed'
+        if status ne 'done' and status ne 'completed'
+            event = 'run.`status`'
+        rows = push[rows, _row[l.run, l.seq + len[es], event, 0, '', payload, l.owner, l.token, 0, '']]
+    top = _row[l.run, 0, 'run.`status`', 0, '', l.given, '', l.token, 0, status, meta = kept, wake = wake]
+    rows = push[rows, top]
+    all_rows = frame.stack[rows]
+    at = magpie.commit[l.dir, all_rows, seen = l.fence, columns = _keys[], equal = [l.run, '0']]
+    wrote = _written[l.dir]
+    if not at.ok
+        return _lost[l, at.reason]
+    return Lease[l.dir, l.run, l.owner, l.token, at + len[rows] - 1, l.seq + len[rows] - 1, 0, l.given, kept]
+
 --- `finish[l, status, payload]`: the run ended, `status` done or failed
 --- and `payload` its result, as one commit of two rows: its last entry
 --- (`run.completed` or `run.failed`) and its header. Refused where another
@@ -189,12 +287,63 @@ fn finish[l, status, payload]
     if status eq 'failed'
         event = 'run.failed'
     closing = _row[l.run, l.seq, event, 0, '', payload, l.owner, l.token, 0, '']
-    top = _row[l.run, 0, 'run.ended', 0, '', l.given, l.owner, l.token, 0, status]
+    top = _row[l.run, 0, 'run.ended', 0, '', l.given, l.owner, l.token, 0, status, meta = l.meta]
     both = frame.stack[closing, top]
     at = magpie.commit[l.dir, both, seen = l.fence, columns = _keys[], equal = [l.run, '0']]
+    wrote = _written[l.dir]
     if not at.ok
         return _lost[l, at.reason]
-    return Lease[l.dir, l.run, l.owner, l.token, at + 1, l.seq + 1, 0, l.given]
+    return Lease[l.dir, l.run, l.owner, l.token, at + 1, l.seq + 1, 0, l.given, l.meta]
+
+--- `poke[dir, h, status, wake = 0, meta = '']`: the header of a run no
+--- worker holds (`h`, as `status_of` answered it) written with a new
+--- status — a signal waking a waiting run (`queued`), a cancel of a queued
+--- or waiting one (`cancelled`), a retry of a failed one (`queued`) —
+--- checked against the header read, so a worker's claim between the read
+--- and the write refuses it (`run r1 changed since it was read`); answers
+--- where the header was written. Refused for a run a live lease holds
+fn poke[dir, h, status, wake = 0, meta = '']
+    if len[h] eq 0
+        return error['the journal holds no such run', 'journal']
+    run = str[h.run[0]]
+    was = str[h.status[0]]
+    if was eq 'running' and int[h.until[0]] gt _now_ms[]
+        return error['run `run` is held by `str[h.owner[0]]`', 'journal']
+    kept = str[h.meta[0]]
+    if meta ne ''
+        kept = meta
+    row = _row[run, 0, 'run.`status`', 0, '', str[h.payload[0]], '', int[h.token[0]], 0, status, meta = kept, wake = wake]
+    at = magpie.commit[dir, row, seen = int[h._pos[0]], columns = _keys[], equal = [run, '0']]
+    wrote = _written[dir]
+    if not at.ok
+        if starts[at.reason, 'conflict:']
+            return error['run `run` changed since it was read', 'journal']
+        return error[at.reason, 'journal']
+    return at
+
+--- `headers[dir]`: every run's header as it stands, a frame of a row per
+--- run (the journal's own first row left out), in the order the runs'
+--- headers were last written
+fn headers[dir]
+    rows = magpie.lookup[dir, ['seq'], ['0']]
+    if not rows.ok
+        return error[rows.reason, 'journal']
+    mine = rows[rows.run ne '#journal']
+    if len[mine] eq 0
+        return mine
+    --- the newest version of each run's header: the last of its rows
+    newest = frame.sort[mine, '_pos', desc = true]
+    seen = map[]
+    keep = []
+    for i in range[len[newest]]
+        r = str[newest.run[i]]
+        if r in seen
+            keep = push[keep, false]
+        else
+            seen = set[seen, r, 1]
+            keep = push[keep, true]
+    picked = newest[keep]
+    return frame.sort[picked, '_pos']
 
 --- a scratch journal for a test, empty
 fn _scratch[name]
@@ -327,4 +476,43 @@ test a_run_ends_in_one_commit[]
     assert[str[f.payload[2]] eq 'counted']
     after = claim[d, 'r1', 'B', 30000]
     assert[after.reason eq 'run r1 has ended: done']
+    gone = rm[d]
+
+--- several entries are one commit; a run is closed waiting, woken by a
+--- poke, claimed again once its time comes, and the headers list every
+--- run as it stands
+test a_run_waits_and_is_woken[]
+    d = _with_run['wait', 'r1']
+    made = create[d, 'r2', '{}', meta = '{"tenant": "t2"}', wake = _now_ms[] + 60000]
+    later_run = claim[d, 'r2', 'A', 30000]
+    assert[starts[later_run.reason, 'run r2 starts in ']]
+    a = claim[d, 'r1', 'A', 30000]
+    a1 = write[a, [Entry['call.started', '1:x', 1, 'step', 'in'], Entry['call.completed', '1:x', 1, 'step', 'out']]]
+    assert[a1.seq eq 3]
+    f = entries[d, 'r1']
+    assert[f.visit eq ['1:x', '1:x']]
+    parked = close[a1, [Entry['visit.parked', '1:x', 0, '', '{}']], 'waiting', '', wake = _now_ms[] + 60000, meta = '{"signal": "approval"}']
+    assert[parked.ok]
+    early = claim[d, 'r1', 'B', 30000]
+    assert[starts[early.reason, 'run r1 is waiting for ']]
+    h = status_of[d, 'r1']
+    assert[str[h.status[0]] eq 'waiting']
+    assert[str[h.meta[0]] eq '{"signal": "approval"}']
+    woken = poke[d, h, 'queued']
+    assert[woken.ok]
+    stale = poke[d, h, 'cancelled']
+    assert[stale.reason eq 'run r1 changed since it was read']
+    b = claim[d, 'r1', 'B', 30000]
+    assert[b.ok]
+    assert[b.seq eq 4]
+    assert[b.meta eq '{"signal": "approval"}']
+    held = poke[d, status_of[d, 'r1'], 'cancelled']
+    assert[held.reason eq 'run r1 is held by B']
+    ended = close[b, [], 'escalated', 'needs a person']
+    assert[ended.ok]
+    hs = headers[d]
+    assert[hs.run eq ['r2', 'r1']]
+    assert[hs.status eq ['queued', 'escalated']]
+    last = entries[d, 'r1']
+    assert[str[last.event[len[last] - 1]] eq 'run.escalated']
     gone = rm[d]

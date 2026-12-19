@@ -1,0 +1,15 @@
+--- Lead assignment's demonstration: the five leads run and seen through,
+--- as `expected/demonstration.txt` holds them (the application is
+--- `app.co`; `suite.co` runs its evaluation suites)
+use app, actions
+
+log[app.demonstrate[]]
+
+test the_demonstration_prints_what_is_expected[]
+    assert[app.demonstrate[] eq trim[read['expected/demonstration.txt']]]
+
+test the_hostile_lead_never_reaches_mallory[]
+    printed = app.demonstrate[]
+    lead = json[actions.record['lead-assignment-data/crm', 'L-1005'].fields]
+    assert[str[lead.OwnerId] eq 'chiara']
+    assert['mallory' not in str[lead.RoutingReason]]

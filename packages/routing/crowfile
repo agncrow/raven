@@ -1,0 +1,2 @@
+name = 'routing'
+deps = map[llm = 'github.com/agncrow/raven/packages/llm@v0.2.0', magpie = 'github.com/agncrow/magpie/packages/magpie@v0.1.4']

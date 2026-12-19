@@ -441,10 +441,33 @@ fn chat[m, talk, system = '', tools = [], tokens = 1024, temperature = 1.0]
         _schema_of[describe[t]]
     return _chat_with[m, talk, system, schemas, tokens, temperature]
 
+--- `chat_schemas[m, talk, system = '', schemas = [], tokens = 1024, temperature = 1.0]`:
+--- `chat` with the tools given as their schemas (JSON text, as
+--- `tool_schema` writes them) instead of as functions: what a model
+--- gateway that holds no functions sends (Raven's routing)
+fn chat_schemas[m, talk, system = '', schemas = [], tokens = 1024, temperature = 1.0]
+    checked = _model_of[m]
+    if not checked.ok
+        return error[checked.reason, 'llm']
+    turns = _talk_of[talk]
+    if not turns.ok
+        return error[turns.reason, 'llm']
+    return _chat_with[m, talk, system, schemas, tokens, temperature]
+
+--- `tool_schema[d]`: a tool's schema as a model is told it (its name, doc
+--- comment and parameters), as `chat` writes it, from the function's
+--- description (`describe[f]`, sys)
+fn tool_schema[d]
+    return _schema_of[d]
+
 --- the reply to a conversation, the model and the conversation read
 fn _chat_with[m, talk, system, tools, most, temperature]
     body = _body_of[m, talk, system, tools, most, temperature, false]
-    r = request['`str[m.base]``_chat_path[m]`', 'POST', body, headers = _headers_of[m, false], timeout = 600]
+    --- (a model may name how long a reply may take: `timeout`, seconds)
+    wait = 600
+    if 'timeout' in m
+        wait = int[m['timeout']]
+    r = request['`str[m.base]``_chat_path[m]`', 'POST', body, headers = _headers_of[m, false], timeout = wait]
     if not r.ok
         return error['cannot reach the model: `r.reason`', 'llm']
     if r.status lt 200 or r.status gte 300
@@ -1573,3 +1596,14 @@ test a_chunks_size_is_hex[]
     assert[_earliest[-1, 4] eq 4]
     assert[_earliest[3, -1] eq 3]
     assert[_earliest[5, 2] eq 2]
+
+--- a tool given as its schema is sent as `chat` sends a function: the
+--- schema `tool_schema` writes, and an unreachable model said so
+test a_tool_is_sent_as_its_schema[]
+    schema = tool_schema[describe[_forecast]]
+    assert[str[json[schema].name] eq '_forecast']
+    assert[str[json[schema].parameters.required[0]] eq 'city']
+    m = reach['openai://127.0.0.1:9/self-model']
+    r = chat_schemas[m, ask['hi'], system = 'Be brief.', schemas = [schema], tokens = 10]
+    assert[not r.ok]
+    assert[starts[r.reason, 'cannot reach the model']]

@@ -1,0 +1,42 @@
+--- W1: durable steps. A graph of three function nodes, each making one
+--- journaled step; N runs one after another on one runtime, the journal
+--- a Magpie log on disk.
+use flow
+
+fn work[x]
+    return str[int[x] + 1]
+
+fn a[ctx, state]
+    n = flow.step[ctx, 'work', work, str[json[state].n]]
+    return '{"n": `n`, "log": ["a"]}'
+
+fn b[ctx, state]
+    n = flow.step[ctx, 'work', work, str[json[state].n]]
+    return '{"n": `n`, "log": ["b"]}'
+
+fn c[ctx, state]
+    n = flow.step[ctx, 'work', work, str[json[state].n]]
+    return '{"n": `n`, "log": ["c"]}'
+
+n_runs = 200
+if len[args[]] gt 0
+    n_runs = int[args[][0]]
+g = flow.graph['steps']
+g = flow.node[g, 'a', a]
+g = flow.node[g, 'b', b]
+g = flow.node[g, 'c', c]
+g = flow.edge[g, 'start', 'a']
+g = flow.edge[g, 'a', 'b']
+g = flow.edge[g, 'b', 'c']
+g = flow.edge[g, 'c', 'end']
+g = flow.reducer[g, 'log', 'append']
+gone = rm['w1.journal']
+gone2 = rm['w1.journal.signals']
+rt = flow.open['w1.journal', graphs = [g]]
+t0 = float[now[]]
+for i in range[n_runs]
+    r = flow.run[rt, 'steps', '{"n": `i`, "log": []}']
+    if r.status ne 'completed'
+        log['run `i`: `r.status` `r.result`']
+dt = float[now[]] - t0
+log['w1 raven: `n_runs` runs in `round[dt * 1000.0] / 1000.0` s, `round[float[n_runs] / dt * 10.0] / 10.0` runs/s, `round[dt / float[n_runs] / 3.0 * 100000.0] / 100.0` ms per superstep']

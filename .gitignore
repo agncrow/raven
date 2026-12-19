@@ -20,3 +20,23 @@ target/
 *.swp
 *~
 __pycache__/
+!examples/lead-assignment/expected/*.txt
+# the scratch logs the packages' tests and the examples make as they run
+packages/*/*-test-*/
+packages/*/*-example/
+examples/lead-assignment/lead-assignment-data/
+!examples/lead-assignment/evals/*.json
+!examples/lead-assignment/evals/traces/*.json
+# the book's pages, rendered by docs/book/site.co (published by the Pages workflow)
+docs/book/crow-site/
+# what bench/run.sh builds and writes
+bench/crow_modules/
+bench/w1_steps
+bench/w3_routing
+bench/w4_memory
+bench/*.journal*
+bench/*.memory
+bench/*.db
+examples/lead-assignment/main
+# what crow check snapshots as it runs
+**/.crow/snapshots/

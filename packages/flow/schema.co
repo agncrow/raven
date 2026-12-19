@@ -1,0 +1,170 @@
+--- `use flow.schema`: a JSON Schema checker for what a workflow's state,
+--- an agent's typed answer and a tool's arguments must meet — the subset
+--- Honeyguide's own checker reads: `type` (one or a list), `properties`,
+--- `required`, `additionalProperties` false, `enum`, `const`, `items`,
+--- `minItems`, `maxItems`, `minimum`, `maximum`, `minLength`, `maxLength`,
+--- `pattern` and `anyOf`. `errors[schema, value]` answers what is wrong,
+--- each as `path: why`, none for a value that meets it.
+
+fn _type_of[t]
+    if t eq 'map'
+        return 'object'
+    if t eq 'array'
+        return 'array'
+    if t eq 'str'
+        return 'string'
+    if t eq 'int'
+        return 'integer'
+    if t eq 'float'
+        return 'number'
+    if t eq 'bool'
+        return 'boolean'
+    return 'null'
+
+fn _is_type[v, want]
+    got = _type_of[type[v]]
+    if want eq got
+        return true
+    if want eq 'number' and got eq 'integer'
+        return true
+    return false
+
+fn _where[path]
+    return path
+
+--- what is wrong with the value (JSON text) against the schema (JSON
+--- text), each as `path: why`
+fn errors[schema, value]
+    s = json[schema]
+    if not s.ok
+        return ['$: the schema is not JSON: `s.reason`']
+    v = json[value]
+    if not v.ok
+        return ['$: not JSON: `value`']
+    return _check[s, v, '$']
+
+--- what is wrong with a JSON null (which a parsed value holds as a
+--- failure) against the schema: a type that is not `null`, an anyOf with
+--- no alternative that takes null, an enum or const without null
+fn _null_errors[s, path]
+    out = []
+    if type[s] ne 'map'
+        return out
+    if 'anyOf' in s
+        for alt in s.anyOf
+            if len[_null_errors[alt, path]] eq 0
+                return out
+        return push[out, '`path`: matches none of anyOf']
+    if 'type' in s
+        want = s.type
+        fits = false
+        if type[want] eq 'array'
+            for w in want
+                if str[w] eq 'null'
+                    fits = true
+        else
+            fits = str[want] eq 'null'
+        if not fits
+            return push[out, '`path`: expected `encode[want]`, got null']
+    if 'const' in s
+        return push[out, '`path`: must be `encode[s.const]`']
+    if 'enum' in s
+        found = false
+        for e in s.enum
+            if not e.ok
+                found = true
+        if not found
+            return push[out, '`path`: null is not one of `encode[s.enum]`']
+    return out
+
+fn _check[s, v, path]
+    out = []
+    if type[s] ne 'map'
+        return out
+    if 'anyOf' in s
+        fits = false
+        for alt in s.anyOf
+            if len[_check[alt, v, path]] eq 0
+                fits = true
+        if not fits
+            out = push[out, '`_where[path]`: matches none of anyOf']
+        return out
+    if 'type' in s
+        want = s.type
+        ok_type = false
+        if type[want] eq 'array'
+            for w in want
+                if _is_type[v, str[w]]
+                    ok_type = true
+        else
+            ok_type = _is_type[v, str[want]]
+        if not ok_type
+            return push[out, '`_where[path]`: expected `encode[want]`, got `_type_of[type[v]]`']
+    if 'const' in s
+        if encode[s.const] ne encode[v]
+            out = push[out, '`_where[path]`: must be `encode[s.const]`']
+    if 'enum' in s
+        found = false
+        for e in s.enum
+            if encode[e] eq encode[v]
+                found = true
+        if not found
+            out = push[out, '`_where[path]`: `encode[v]` is not one of `encode[s.enum]`']
+    t = _type_of[type[v]]
+    if t eq 'object'
+        if 'required' in s
+            for r in s.required
+                if str[r] not in v
+                    out = push[out, '`_where[path]`: `str[r]` is required']
+        if 'properties' in s
+            for k in keys[s.properties]
+                if k in v
+                    child = v[k]
+                    if child.ok
+                        out = concat[out, _check[s.properties[k], child, '`path`.`k`']]
+                    else
+                        out = concat[out, _null_errors[s.properties[k], '`path`.`k`']]
+        if 'additionalProperties' in s
+            if type[s.additionalProperties] eq 'bool'
+                if not s.additionalProperties
+                    for k in keys[v]
+                        if 'properties' not in s or k not in s.properties
+                            out = push[out, '`_where[path]`: `k` is not allowed']
+    if t eq 'array'
+        if 'items' in s
+            i = 0
+            for x in v
+                if x.ok
+                    out = concat[out, _check[s.items, x, '`path`[`i`]']]
+                else
+                    out = concat[out, _null_errors[s.items, '`path`[`i`]']]
+                i = i + 1
+        if 'minItems' in s and len[v] lt int[s.minItems]
+            out = push[out, '`_where[path]`: fewer than `s.minItems` items']
+        if 'maxItems' in s and len[v] gt int[s.maxItems]
+            out = push[out, '`_where[path]`: more than `s.maxItems` items']
+    if t eq 'integer' or t eq 'number'
+        if 'minimum' in s and float[v] lt float[s.minimum]
+            out = push[out, '`_where[path]`: less than `s.minimum`']
+        if 'maximum' in s and float[v] gt float[s.maximum]
+            out = push[out, '`_where[path]`: more than `s.maximum`']
+    if t eq 'string'
+        n = len[str[v]]
+        if 'minLength' in s and n lt int[s.minLength]
+            out = push[out, '`_where[path]`: shorter than `s.minLength`']
+        if 'maxLength' in s and n gt int[s.maxLength]
+            out = push[out, '`_where[path]`: longer than `s.maxLength`']
+        if 'pattern' in s
+            if not matches[str[v], str[s.pattern]]
+                out = push[out, '`_where[path]`: does not match `str[s.pattern]`']
+    return out
+
+test[]
+    errors['{"type": "object", "required": ["a"]}', '{"a": 1}'] eq []
+    errors['{"type": "object", "required": ["a"]}', '{}'] eq ['$: a is required']
+    errors['{"type": "object", "properties": {"c": {"enum": ["billing", "bug"]}}}', '{"c": "x"}'] eq ['$.c: "x" is not one of ["billing","bug"]']
+    errors['{"type": "array", "items": {"type": "integer"}}', '[1, "a"]'] eq ['$[1]: expected "integer", got string']
+    errors['{"type": "number", "minimum": 0}', '-1'] eq ['$: less than 0']
+    errors['{"type": "object", "properties": {"a": {}}, "additionalProperties": false}', '{"a": 1, "b": 2}'] eq ['$: b is not allowed']
+    errors['{"anyOf": [{"type": "string"}, {"type": "integer"}]}', 'true'] eq ['$: matches none of anyOf']
+    errors['{"type": "string", "pattern": "^A-[0-9]+$"}', '"A-100"'] eq []

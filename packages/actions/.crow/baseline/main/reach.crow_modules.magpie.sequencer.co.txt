@@ -1,0 +1,7 @@
+reach crow_modules/magpie/sequencer.co
+  files: canonical, exists, file, filesize, ls
+  files.write: flushed, link, rm
+  process: env
+  exit: exit
+  session: later
+  waits: sleep

@@ -1,0 +1,42 @@
+--- the actions package against a stand-in Salesforce org (tests/salesforce.py
+--- serves it): a change previewed against the org's record, written with
+--- If-Unmodified-Since and stamped with its idempotency key, read back and
+--- verified; a record changed after its preview refused with a 412; a write
+--- whose answer was lost found by its key instead of made again; a refused
+--- token; and the org's API use as its answers reported it.
+use actions
+
+url = str[env['SF_URL']]
+c = actions.salesforce[url, token_env = 'SF_TOKEN']
+gone = rm['sf-desk']
+d = actions.desk['sf-desk', c]
+a = actions.action['assign_owner', 'Lead', ['OwnerId', 'Status'], rules = []]
+
+p = actions.propose[d, a, '00Q000000000001', '{"OwnerId": "005000000000ADA", "Status": "Working"}', why = 'covers emea']
+for line in json[p]['preview']
+    log['preview: `str[line[\'field\']]` `encode[line[\'from\']]` -> `encode[line[\'to\']]`']
+r = json[actions.execute[d, p]]
+log['written: `str[r[\'state\']]` at version `int[r[\'version\']]`']
+again = json[actions.execute[d, p]]
+log['executed again: `str[again[\'state\']]`']
+
+--- someone edits the record after the preview
+p2 = actions.propose[d, a, '00Q000000000002', '{"OwnerId": "005000000000LEO"}']
+bumped = request['`url`/test/bump/00Q000000000002', 'POST', '{}']
+r2 = json[actions.execute[d, p2]]
+log['changed after its preview: `str[r2[\'state\']]`: `str[r2[\'outcome\']]`']
+
+--- the org applies the write but its answer never comes
+p3 = actions.propose[d, a, '00Q000000000003', '{"Status": "Qualified"}']
+lose = request['`url`/test/lose', 'POST', '{}']
+r3 = json[actions.execute[d, p3]]
+seen_by_org = request['`url`/test/writes/00Q000000000003'].body
+log['answer lost: `str[r3[\'state\']]`, writes the org saw: `seen_by_org`']
+
+--- a token the org refuses
+bad = actions.desk['sf-desk-bad', actions.salesforce[url, token_env = 'SF_WRONG']]
+refused = actions.propose[bad, a, '00Q000000000001', '{"Status": "Nurturing"}']
+log['a refused token: `refused.reason`']
+log['api use: `actions.api_usage[c]`']
+gone = rm['sf-desk']
+gone2 = rm['sf-desk-bad']

@@ -1,0 +1,17 @@
+--- W3: model routing. N requests, each a different question (so no cache
+--- answers), routed over a catalog of three scripted models: filters,
+--- score, call, ledger.
+use routing, llm
+
+n = 2000
+if len[args[]] gt 0
+    n = int[args[][0]]
+cat = '[{"id": "small", "provider": "scripted", "cost_in": 0.25, "cost_out": 1.25, "quality": 0.6}, {"id": "mid", "provider": "scripted", "cost_in": 1.0, "cost_out": 5.0, "quality": 0.75}, {"id": "large", "provider": "scripted", "cost_in": 3.0, "cost_out": 15.0, "quality": 0.9}]'
+c = routing.config[cat, scripts = '{"small": ["an answer"], "mid": ["an answer"], "large": ["an answer"]}']
+t0 = float[now[]]
+last = ''
+for i in range[n]
+    r = routing.complete[c, routing.request_of[llm.ask['question number `i`: what is `i` plus `i`?'], task = 'qa', tenant = 'acme']]
+    last = str[json[r].model]
+dt = float[now[]] - t0
+log['w3 raven: `n` routed calls in `round[dt * 1000.0] / 1000.0` s, `round[float[n] / dt]` calls/s, `round[dt / float[n] * 1000000.0]` us per call (last on `last`)']

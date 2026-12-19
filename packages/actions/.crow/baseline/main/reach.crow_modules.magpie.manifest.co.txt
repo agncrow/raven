@@ -1,0 +1,3 @@
+reach crow_modules/magpie/manifest.co
+  files: exists, file, filesize
+  files.write: flushed, move

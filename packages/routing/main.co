@@ -1,0 +1,956 @@
+--- `use routing`: a model gateway over a catalog you own — Honeyguide's
+--- model routing, written in Crow. A request (JSON: the conversation in
+--- llm's shape, the system prompt, the tools as schemas, the task, the
+--- tenant and what the answer needs) is routed in two moves: hard filters
+--- first (the tenant's rules, data residency, privacy, capabilities,
+--- context size, a quality floor and the budget left), then a score of
+--- quality, cost, latency and reliability. The chosen model is asked; a
+--- failure falls back to the next one, a rate limit cools a model down,
+--- repeated failures open its circuit breaker, and an answer that fails
+--- the request's checks (a JSON Schema, a pattern) is asked of the next
+--- model. Rules answer without a model, a cascade asks a small model
+--- first, an exact cache and a semantic cache answer what was asked
+--- before, and every answer says how it was routed. Budgets per tenant
+--- and workflow in money or tokens are kept in a spend ledger (a Magpie
+--- log, or the process's memory). Providers: `scripted` (answers written
+--- in the configuration: what tests and examples use), `anthropic` and
+--- `openai` (any OpenAI-compatible server) through Raven's llm, and
+--- `remote` (another process's gateway over HTTP, `serve`).
+--- A package, called qualified; REFERENCE.md lists every function.
+use memory
+use frame as fr
+use web
+use magpie
+use llm
+
+--- ── the catalog ───────────────────────────────────────────────────────
+
+--- a model of the catalog: its id, provider (`scripted`, `anthropic`,
+--- `openai`, `remote`), the provider's name for it, the URL llm reaches it
+--- at (empty: from the provider and name), its price per million tokens in
+--- and out, its usual latency (ms), its quality (0 to 1), its context
+--- (tokens), what it can do (`tools`, `json`, `vision`, …), the regions
+--- it runs in, whether it keeps no data (`zero_retention`), the tenants
+--- allowed (none: every tenant), its size (`small`, `large`) for
+--- cascades, and how long a reply may take (`timeout`, seconds, 600 unless
+--- told): a slower one is a failure the next model answers
+struct Model [id, provider, name, url, cost_in, cost_out, latency_ms, quality, context, can, regions, zero_retention, tenants, size, timeout]
+
+--- a configuration: the catalog (JSON list), scripts for the scripted
+--- provider (JSON: model id to a list of answers), rules that answer
+--- without a model (JSON list of {match, answer}), budgets (JSON: tenant
+--- or `tenant/workflow` to {cost, tokens}), the weights of the score (JSON),
+--- where the spend ledger and the exact cache are kept (a Magpie log's
+--- directory; empty for the process's memory), the semantic cache's
+--- threshold (0 for none), and the most attempts across models
+struct Config [models, scripts, rules, budgets, weights, ledger, threshold, attempts]
+
+--- `config[models, scripts = '{}', rules = '[]', budgets = '{}', weights = '', ledger = '', threshold = 0.0, attempts = 3]`:
+--- a gateway's configuration, `models` the catalog as a JSON list of
+--- objects with the fields of `Model` (`id` and `provider` required)
+fn config[models, scripts = '{}', rules = '[]', budgets = '{}', weights = '', ledger = '', threshold = 0.0, attempts = 3]
+    w = weights
+    if w eq ''
+        w = '{"quality": 0.5, "cost": 0.2, "latency": 0.15, "reliability": 0.15}'
+    return Config[models, scripts, rules, budgets, w, ledger, threshold, attempts]
+
+--- `load[path]`: a configuration read from a JSON file of the same fields
+fn load[path]
+    t = read[path]
+    if not t.ok
+        return error['cannot read `path`: `t.reason`', 'routing']
+    c = json[t]
+    if not c.ok
+        return error['`path` is not JSON', 'routing']
+    return to_config[t]
+
+--- `to_config[text]`: a configuration from its JSON (as `as_json` writes it)
+fn to_config[t]
+    c = json[t]
+    if not c.ok
+        return error['the configuration is not JSON', 'routing']
+    scripts = '{}'
+    if 'scripts' in c
+        scripts = encode[c.scripts]
+    rules = '[]'
+    if 'rules' in c
+        rules = encode[c.rules]
+    budgets = '{}'
+    if 'budgets' in c
+        budgets = encode[c.budgets]
+    weights = ''
+    if 'weights' in c
+        weights = encode[c.weights]
+    ledger = ''
+    if 'ledger' in c
+        ledger = str[c.ledger]
+    threshold = 0.0
+    if 'threshold' in c
+        threshold = float[c.threshold]
+    attempts = 3
+    if 'attempts' in c
+        attempts = int[c.attempts]
+    return config[encode[c.models], scripts = scripts, rules = rules, budgets = budgets, weights = weights, ledger = ledger, threshold = threshold, attempts = attempts]
+
+--- `as_json[c]`: a configuration as JSON
+fn as_json[c]
+    return '{"models": `c.models`, "scripts": `c.scripts`, "rules": `c.rules`, "budgets": `c.budgets`, "weights": `c.weights`, "ledger": `encode[c.ledger]`, "threshold": `c.threshold`, "attempts": `c.attempts`}'
+
+fn _texts_of[v]
+    out = []
+    for x in v
+        out = push[out, str[x]]
+    return out
+
+fn _model_of[o]
+    url = ''
+    if 'url' in o
+        url = str[o.url]
+    name = str[o.id]
+    if 'name' in o
+        name = str[o.name]
+    cost_in = 0.0
+    if 'cost_in' in o
+        cost_in = float[o.cost_in]
+    cost_out = 0.0
+    if 'cost_out' in o
+        cost_out = float[o.cost_out]
+    latency = 1000
+    if 'latency_ms' in o
+        latency = int[o.latency_ms]
+    quality = 0.5
+    if 'quality' in o
+        quality = float[o.quality]
+    context = 100000
+    if 'context' in o
+        context = int[o.context]
+    can = []
+    if 'can' in o
+        can = _texts_of[o.can]
+    regions = []
+    if 'regions' in o
+        regions = _texts_of[o.regions]
+    zr = false
+    if 'zero_retention' in o
+        zr = o.zero_retention eq true
+    tenants = []
+    if 'tenants' in o
+        tenants = _texts_of[o.tenants]
+    size = 'large'
+    if 'size' in o
+        size = str[o.size]
+    wait = 600
+    if 'timeout' in o
+        wait = int[o['timeout']]
+    return Model[str[o.id], str[o.provider], name, url, cost_in, cost_out, latency, quality, context, can, regions, zr, tenants, size, wait]
+
+--- `catalog[c]`: the configuration's models, as a list of `Model`
+fn catalog[c]
+    out = []
+    ms = json[c.models]
+    for o in ms
+        out = push[out, _model_of[o]]
+    return out
+
+--- ── health ────────────────────────────────────────────────────────────
+
+--- a model's health in this process: failures in a row, when its
+--- cool-down ends (ms), whether its breaker is open and since when, and
+--- its calls and successes (its reliability)
+struct Health [fails, cool_until, open, opened_at, calls, wins]
+
+fn _now_ms[]
+    return int[float[now[]] * 1000.0]
+
+fn _health[id]
+    return recall['routing/health/`id`', Health[0, 0, false, 0, 0, 0]]
+
+fn _set_health[id, h]
+    remember['routing/health/`id`', h]
+    return h
+
+--- a call's outcome counted: a success closes the breaker; a rate limit
+--- cools the model down; five failures in a row open its breaker for 30 s
+fn _counted[id, ok, rate_limited]
+    h = _health[id]
+    if ok
+        return _set_health[id, Health[0, 0, false, 0, h.calls + 1, h.wins + 1]]
+    fails = h.fails + 1
+    cool = h.cool_until
+    if rate_limited
+        cool = _now_ms[] + 30000
+    opened = h.open
+    at = h.opened_at
+    if fails gte 5
+        opened = true
+        at = _now_ms[]
+    return _set_health[id, Health[fails, cool, opened, at, h.calls + 1, h.wins]]
+
+--- whether a model may be asked now: not cooling down, its breaker closed
+--- or half open (30 s after it opened, one call is let through)
+fn _available[id]
+    h = _health[id]
+    clock = _now_ms[]
+    if h.cool_until gt clock
+        return false
+    if h.open and clock - h.opened_at lt 30000
+        return false
+    return true
+
+--- `health[id]`: a model's health (JSON: fails, cooling, open, calls,
+--- reliability)
+fn health[id]
+    h = _health[id]
+    rel = 1.0
+    if h.calls gt 0
+        rel = float[h.wins] / float[h.calls]
+    return '{"fails": `h.fails`, "cooling": `h.cool_until gt _now_ms[]`, "open": `h.open`, "calls": `h.calls`, "reliability": `rel`}'
+
+--- `reset_health[]`: every model's health forgotten (a test's start)
+fn reset_health[]
+    forget['routing/health']
+    forget['routing/script']
+    forget['routing/cache']
+    forget['routing/spend']
+    forget['routing/quality']
+    return true
+
+--- ── the quality store ─────────────────────────────────────────────────
+
+struct Tally [passes, tries]
+
+--- `record_quality[model, task, passes, tries]`: pass counts of a model on
+--- a task type (from eval results), what routing scores and floors by
+fn record_quality[model, task, passes, tries]
+    k = 'routing/quality/`model`/`task`'
+    t = recall[k, Tally[0, 0]]
+    remember[k, Tally[t.passes + passes, t.tries + tries]]
+    return true
+
+--- `measured[model, task]`: the lower end of the 95% Wilson interval of the
+--- model's pass rate on the task, -1 where nothing was measured
+fn measured[model, task]
+    t = recall['routing/quality/`model`/`task`', Tally[0, 0]]
+    if t.tries eq 0
+        return -1.0
+    return wilson_low[t.passes, t.tries]
+
+--- `wilson_low[passes, tries]`: the lower end of the 95% Wilson score
+--- interval of a pass rate
+fn wilson_low[passes, tries]
+    if tries eq 0
+        return 0.0
+    z = 1.959963984540054
+    n = float[tries]
+    p = float[passes] / n
+    centre = p + z * z / (2.0 * n)
+    spread = z * sqrt[p * (1.0 - p) / n + z * z / (4.0 * n * n)]
+    return (centre - spread) / (1.0 + z * z / n)
+
+--- `wilson_high[passes, tries]`: the upper end of the interval
+fn wilson_high[passes, tries]
+    if tries eq 0
+        return 1.0
+    z = 1.959963984540054
+    n = float[tries]
+    p = float[passes] / n
+    centre = p + z * z / (2.0 * n)
+    spread = z * sqrt[p * (1.0 - p) / n + z * z / (4.0 * n * n)]
+    return (centre + spread) / (1.0 + z * z / n)
+
+--- ── spend and budgets ─────────────────────────────────────────────────
+
+struct Spend [cost, tokens]
+
+fn _spend_key[c, who]
+    return 'routing/spend/`who`'
+
+--- what a tenant (or `tenant/workflow`) has spent: the ledger's rows
+--- added up where the configuration keeps one, else the process's memory
+fn spent[c, who]
+    if c.ledger eq ''
+        return recall[_spend_key[c, who], Spend[0.0, 0]]
+    first = magpie.head[c.ledger]
+    if not first.ok or first lt 0
+        return Spend[0.0, 0]
+    rows = magpie.lookup[c.ledger, ['who'], [who]]
+    if not rows.ok
+        return Spend[0.0, 0]
+    total = 0.0
+    tokens = 0
+    for i in range[len[rows]]
+        total = total + float[rows.cost[i]]
+        tokens = tokens + int[rows.tokens[i]]
+    return Spend[total, tokens]
+
+--- a call's cost written to the ledger, for the tenant and for the
+--- tenant's workflow
+fn _charge[c, tenant, workflow, model, cost, tokens]
+    whos = [tenant]
+    if workflow ne ''
+        whos = push[whos, '`tenant`/`workflow`']
+    for who in whos
+        if c.ledger eq ''
+            s = spent[c, who]
+            remember[_spend_key[c, who], Spend[s.cost + cost, s.tokens + tokens]]
+        else
+            row = fr.new[who = [who], model = [model], cost = [cost], tokens = [tokens], at = [_now_ms[]]]
+            first = magpie.head[c.ledger]
+            if not first.ok or first lt 0
+                made = magpie.batch[c.ledger, row]
+            else
+                made = magpie.put[c.ledger, row]
+    return true
+
+--- what a budget leaves: the least left of the tenant's and the workflow's
+--- budgets, in money (-1 for no bound) and tokens (-1 for no bound)
+fn _left[c, tenant, workflow]
+    b = json[c.budgets]
+    cost_left = -1.0
+    tokens_left = -1
+    whos = [tenant]
+    if workflow ne ''
+        whos = push[whos, '`tenant`/`workflow`']
+    for who in whos
+        if who in b
+            lim = b[who]
+            s = spent[c, who]
+            if 'cost' in lim
+                l = float[lim.cost] - s.cost
+                if l lt 0.0
+                    l = 0.0
+                if cost_left lt 0.0 or l lt cost_left
+                    cost_left = l
+            if 'tokens' in lim
+                l2 = int[lim.tokens] - s.tokens
+                if l2 lt 0
+                    l2 = 0
+                if tokens_left lt 0 or l2 lt tokens_left
+                    tokens_left = l2
+    return Spend[cost_left, tokens_left]
+
+--- ── choosing a model ──────────────────────────────────────────────────
+
+--- what a request asks of the model it routes to: the task, tenant and
+--- workflow, the capabilities needed, the region, whether it must keep no
+--- data, a quality floor, a size of context it needs, a model it is pinned
+--- to (empty: none), and the most it may cost
+struct Needs [task, tenant, workflow, can, region, zero_retention, floor, context, pinned, max_cost]
+
+fn _field_text[r, name, default]
+    if name in r
+        return str[r[name]]
+    return default
+
+fn needs_of[req]
+    r = json[req]
+    can = []
+    if 'needs' in r
+        can = _texts_of[r.needs]
+    if 'tools' in r and len[r.tools] gt 0 and 'tools' not in can
+        can = push[can, 'tools']
+    zr = false
+    if 'zero_retention' in r
+        zr = r.zero_retention eq true
+    floor_q = 0.0
+    if 'floor' in r
+        floor_q = float[r.floor]
+    max_cost = -1.0
+    if 'max_cost' in r
+        max_cost = float[r.max_cost]
+    ctx_need = len[req] / 4
+    return Needs[_field_text[r, 'task', 'default'], _field_text[r, 'tenant', 'default'], _field_text[r, 'workflow', ''], can, _field_text[r, 'region', ''], zr, floor_q, ctx_need, _field_text[r, 'pinned', ''], max_cost]
+
+--- why a model is filtered out for the request, empty text where it is not
+fn _filtered[m, n, left]
+    if len[m.tenants] gt 0 and n.tenant not in m.tenants
+        return 'not allowed for tenant `n.tenant`'
+    if n.region ne '' and len[m.regions] gt 0 and n.region not in m.regions
+        return 'does not run in `n.region`'
+    if n.zero_retention and not m.zero_retention
+        return 'keeps data'
+    for need in n.can
+        if need not in m.can
+            return 'cannot do `need`'
+    if n.context gt m.context
+        return 'context of `m.context` tokens is too small'
+    q = m.quality
+    meas = measured[m.id, n.task]
+    if meas gte 0.0
+        q = meas
+    if n.floor gt 0.0 and q lt n.floor
+        return 'quality `round[q * 100.0] / 100.0` under the floor `n.floor`'
+    if left.cost gte 0.0 and left.cost lte 0.0
+        return 'the budget is spent'
+    if left.tokens gte 0 and left.tokens lte 0
+        return 'the token budget is spent'
+    if n.max_cost gte 0.0 and _price[m, 1000, 500] gt n.max_cost
+        return 'costs more than `n.max_cost`'
+    if not _available[m.id]
+        return 'cooling down or its breaker is open'
+    return ''
+
+--- what a call of so many tokens in and out costs on a model
+fn _price[m, tin, tout]
+    return (float[tin] * m.cost_in + float[tout] * m.cost_out) / 1000000.0
+
+--- a model's score for the request: quality, cost, latency and
+--- reliability, each from 0 to 1, weighted
+fn _score[m, n, w]
+    q = m.quality
+    meas = measured[m.id, n.task]
+    if meas gte 0.0
+        q = meas
+    cheap = 1.0 / (1.0 + _price[m, 1000, 500] * 100.0)
+    fast = 1.0 / (1.0 + float[m.latency_ms] / 1000.0)
+    h = json[health[m.id]]
+    rel = float[h.reliability]
+    return float[w.quality] * q + float[w.cost] * cheap + float[w.latency] * fast + float[w.reliability] * rel
+
+--- a choice: the models in the order they will be tried, and why each
+--- other was left out (JSON)
+struct Choice [order, left_out]
+
+--- `choose[c, req]`: the models a request may go to, best first, and why
+--- each other one was left out
+fn choose[c, req]
+    n = needs_of[req]
+    left = _left[c, n.tenant, n.workflow]
+    w = json[c.weights]
+    scored = []
+    names = []
+    out_parts = []
+    for m in catalog[c]
+        why = _filtered[m, n, left]
+        if n.pinned ne '' and m.id ne n.pinned
+            why = 'the run is pinned to `n.pinned`'
+        if why eq ''
+            scored = push[scored, _score[m, n, w]]
+            names = push[names, m.id]
+        else
+            out_parts = push[out_parts, '{"model": `encode[m.id]`, "why": `encode[why]`}']
+    order = []
+    taken = map[]
+    k = 0
+    while k lt len[names]
+        best = -1
+        for i in range[len[names]]
+            if names[i] not in taken
+                if best lt 0 or scored[i] gt scored[best]
+                    best = i
+        taken = set[taken, names[best], 1]
+        order = push[order, names[best]]
+        k = k + 1
+    glued = join[out_parts, ', ']
+    return Choice[order, '[`glued`]']
+
+--- `explain[c, req]`: how a request would be routed, without a call (JSON:
+--- the order, and why each other model was left out)
+fn explain[c, req]
+    ch = choose[c, req]
+    quoted = for x in ch.order
+        encode[x]
+    glued = join[quoted, ', ']
+    return '{"order": [`glued`], "left_out": `ch.left_out`}'
+
+--- ── answering ─────────────────────────────────────────────────────────
+
+fn _model_named[c, id]
+    out = Model['', '', '', '', 0.0, 0.0, 0, 0.0, 0, [], [], false, [], '', 600]
+    for m in catalog[c]
+        if m.id eq id
+            out = m
+    return out
+
+struct Count [n]
+
+fn _bumped[c, k]
+    return Count[c.n + k]
+
+--- the scripted provider's next answer for a model: its answers in order,
+--- the last one again once they run out — or, where answers carry `when`
+--- (a pattern of the request) and `turn` (the model turn, from 1), the
+--- first that fits the request; an answer is a reply object or
+--- text (a reply of that text), `{"fail": "why"}` a failure and
+--- `{"fail": "rate limit"}` a rate limit
+fn _scripted[c, m, req]
+    s = json[c.scripts]
+    if m.id not in s
+        return error['the script has no answers for `m.id`', 'routing']
+    answers = s[m.id]
+    if len[answers] eq 0
+        return error['the script for `m.id` is empty', 'routing']
+    keyed = false
+    for x in answers
+        if type[x] eq 'map' and 'when' in x
+            keyed = true
+    k = 0
+    if keyed
+        turn = _turn_of[req]
+        k = -1
+        for i in range[len[answers]]
+            x = answers[i]
+            if k lt 0 and type[x] eq 'map' and 'when' in x and matches[req, str[x.when]]
+                if 'turn' not in x or int[x.turn] eq turn
+                    k = i
+        if k lt 0
+            return error['the script for `m.id` has no answer for turn `turn` of this request', 'routing']
+    else
+        k = revise['routing/script/`m.id`', Count[0], _bumped, 1].n - 1
+        if k gte len[answers]
+            k = len[answers] - 1
+    a = answers[k]
+    if type[a] eq 'str'
+        return _reply_of_text[str[a], req]
+    if 'fail' in a
+        return error[str[a.fail], 'routing']
+    t = ''
+    if 'text' in a
+        t = str[a.text]
+    calls = '[]'
+    if 'calls' in a
+        calls = encode[a.calls]
+    tin = len[req] / 4
+    tout = len[t] / 4 + 1
+    if 'usage' in a
+        tin = int[a.usage.input]
+        tout = int[a.usage.output]
+    stop = 'end'
+    if len[json[calls]] gt 0
+        stop = 'tool'
+    return '{"text": `encode[t]`, "calls": `calls`, "usage": {"input": `tin`, "output": `tout`}, "stop": "`stop`"}'
+
+--- the turn a request asks for: its model turns so far and one
+fn _turn_of[req]
+    r = json[req]
+    n = 1
+    if 'talk' in r
+        for t in r.talk
+            if str[t.role] eq 'assistant'
+                n = n + 1
+    return n
+
+fn _reply_of_text[t, req]
+    return '{"text": `encode[t]`, "calls": [], "usage": {"input": `len[req] / 4`, "output": `len[t] / 4 + 1`}, "stop": "end"}'
+
+--- a real provider asked through llm: anthropic or any OpenAI-compatible
+--- server
+fn _through_llm[m, req]
+    r = json[req]
+    url = m.url
+    if url eq ''
+        if m.provider eq 'anthropic'
+            url = 'anthropic://`m.name`'
+        else
+            url = 'openai://localhost:11434/`m.name`'
+    reached = llm.reach[url]
+    if not reached.ok
+        return reached
+    --- (the catalog's timeout for the model: a reply slower than it is a
+    --- failure the next model answers)
+    lm = json['`slice[trim[encode[reached]], 0, len[trim[encode[reached]]] - 1]`, "timeout": `m.timeout`}']
+    talk = llm.ask['']
+    if 'talk' in r
+        talk = r.talk
+    system = ''
+    if 'system' in r
+        system = str[r.system]
+    schemas = []
+    if 'tools' in r
+        for t in r.tools
+            schemas = push[schemas, encode[t]]
+    tokens = 1024
+    if 'tokens' in r
+        tokens = int[r.tokens]
+    temperature = 1.0
+    if 'temperature' in r
+        temperature = float[r.temperature]
+    reply = llm.chat_schemas[lm, talk, system = system, schemas = schemas, tokens = tokens, temperature = temperature]
+    if not reply.ok
+        return reply
+    return encode[reply]
+
+--- another process's gateway asked over HTTP (`gateway`)
+fn _remote[m, req]
+    r = request['`m.url`/complete', 'POST', req, headers = map['content-type' = 'application/json'], timeout = m.timeout]
+    if not r.ok
+        return error['cannot reach the gateway at `m.url`: `r.reason`', 'routing']
+    if r.status ne 200
+        return error['the gateway answered `r.status`: `r.body`', 'routing']
+    return r.body
+
+--- one model asked
+fn _ask[c, m, req]
+    if m.provider eq 'scripted'
+        return _scripted[c, m, req]
+    if m.provider eq 'anthropic' or m.provider eq 'openai'
+        return _through_llm[m, req]
+    if m.provider eq 'remote'
+        return _remote[m, req]
+    return error['no provider `m.provider`', 'routing']
+
+--- whether an answer meets the request's checks: a JSON Schema its text
+--- must meet (`output_schema`) and a pattern it must match (`pattern`);
+--- answers why not, empty text where it does
+fn _unaccepted[req, reply]
+    r = json[req]
+    a = json[reply]
+    if len[a.calls] gt 0
+        return ''
+    t = str[a.text]
+    if 'pattern' in r
+        if not matches[t, str[r.pattern]]
+            return 'the answer does not match `str[r.pattern]`'
+    if 'output_schema' in r
+        v = json[_json_part[t]]
+        if not v.ok
+            return 'the answer is no JSON'
+        bad = _schema_misses[encode[r.output_schema], _json_part[t]]
+        if bad ne ''
+            return bad
+    return ''
+
+--- the JSON in a model's text: the text itself, or what a ```json fence
+--- holds
+fn _json_part[t]
+    s = trim[t]
+    if starts[s, '\`\`\`']
+        lines_of = split[s, '\n']
+        kept = []
+        for i in range[len[lines_of]]
+            if i gt 0 and not starts[trim[lines_of[i]], '\`\`\`']
+                kept = push[kept, lines_of[i]]
+        nl = '\n'
+        return join[kept, nl]
+    return s
+
+--- the first way a value misses a schema's `required` fields and `type`
+--- (the gateway's own light check; flow checks typed answers in full)
+fn _schema_misses[schema, value]
+    s = json[schema]
+    v = json[value]
+    if 'type' in s and str[s.type] eq 'object' and type[v] ne 'map'
+        return 'the answer is not an object'
+    if 'required' in s
+        for r in s.required
+            if type[v] ne 'map' or str[r] not in v
+                return 'the answer lacks `str[r]`'
+    return ''
+
+--- a rule that answers without a model: the first rule whose `match`
+--- (a pattern) the last user turn matches
+fn _ruled[c, req]
+    rules = json[c.rules]
+    r = json[req]
+    last = ''
+    if 'talk' in r
+        for turn in r.talk
+            if str[turn.role] eq 'user'
+                last = str[turn.text]
+    if 'prompt' in r
+        last = str[r.prompt]
+    for rule in rules
+        if matches[last, str[rule.match]]
+            return _reply_of_text[str[rule.answer], '']
+    return ''
+
+--- a request's key in the caches: its conversation, system, tools and task
+fn _cache_key[req]
+    r = json[req]
+    parts = []
+    for name in ['talk', 'system', 'tools', 'task', 'output_schema']
+        if name in r
+            parts = push[parts, encode[r[name]]]
+    nl = '\n'
+    return hash[join[parts, nl], 'sha256']
+
+struct Cached [reply]
+
+--- the words of a request's last user turn, as a bag (for the semantic
+--- cache): a vector of 64 buckets, each word hashed into one
+fn _bag[req]
+    r = json[req]
+    last = ''
+    if 'talk' in r
+        for turn in r.talk
+            if str[turn.role] eq 'user'
+                last = str[turn.text]
+    v = []
+    for i in range[64]
+        v = push[v, 0.0]
+    for w in split[lower[sub[last, '[^a-zA-Z0-9]+', ' ']], ' ']
+        if len[w] gt 2
+            h = hash[w, 'md5']
+            b = 0
+            for ch in split[slice[h, 0, 4], '']
+                b = b * 16 + _hex_digit[ch]
+            b = b % 64
+            v[b] = v[b] + 1.0
+    return v
+
+fn _hex_digit[ch]
+    d = '0123456789abcdef'
+    for i in range[16]
+        if slice[d, i, i + 1] eq ch
+            return i
+    return 0
+
+fn _cosine[a, b]
+    dot_ab = 0.0
+    na = 0.0
+    nb = 0.0
+    for i in range[len[a]]
+        dot_ab = dot_ab + a[i] * b[i]
+        na = na + a[i] * a[i]
+        nb = nb + b[i] * b[i]
+    if na eq 0.0 or nb eq 0.0
+        return 0.0
+    return dot_ab / sqrt[na * nb]
+
+struct Semantic [keys, bags, replies]
+
+--- a reply the caches hold for the request: the exact one, else (with a
+--- threshold) the one whose question's words lie nearest, within it
+fn _from_cache[c, req]
+    exact = recall['routing/cache/exact/`_cache_key[req]`', Cached['']]
+    if exact.reply ne ''
+        return obj_put_route[exact.reply, '"cache": "exact"']
+    if c.threshold gt 0.0
+        sem = recall['routing/cache/semantic', Semantic[[], [], []]]
+        mine = _bag[req]
+        best = -1
+        best_s = 0.0
+        for i in range[len[sem.keys]]
+            s = _cosine[mine, sem.bags[i]]
+            if s gte c.threshold and s gt best_s
+                best = i
+                best_s = s
+        if best gte 0
+            return obj_put_route[sem.replies[best], '"cache": "semantic", "similarity": `best_s`']
+    return ''
+
+fn _to_cache[c, req, reply]
+    remember['routing/cache/exact/`_cache_key[req]`', Cached[reply]]
+    if c.threshold gt 0.0
+        sem = recall['routing/cache/semantic', Semantic[[], [], []]]
+        remember['routing/cache/semantic', Semantic[push[sem.keys, _cache_key[req]], push[sem.bags, _bag[req]], push[sem.replies, reply]]]
+    return true
+
+--- a reply with a field more on its `route` object
+fn obj_put_route[reply, more]
+    t = trim[reply]
+    return '`slice[t, 0, len[t] - 1]`, "route_note": {`more`}}'
+
+--- a failure's class: `retry` (the next model may answer), `pause` (the
+--- run waits: every model is cooling down or its budget is spent) or
+--- `stop` (the request itself is wrong)
+fn classify[why]
+    w = lower[why]
+    if 'rate limit' in w or '429' in w or 'overloaded' in w or '529' in w
+        return 'retry'
+    if 'cannot reach' in w or 'timed out' in w or 'no answer in' in w or '500' in w or '502' in w or '503' in w
+        return 'retry'
+    if 'budget' in w or 'cooling' in w
+        return 'pause'
+    if '400' in w or '401' in w or '403' in w or 'invalid' in w
+        return 'stop'
+    return 'retry'
+
+--- `complete[c, req, cascade = false]`: the request answered — by a rule,
+--- from a cache, or by the models the routing chooses, best first, each
+--- failure or refused answer falling back to the next; with `cascade`, the
+--- small models are tried before the large. Answers the reply in llm's
+--- shape (`text`, `calls`, `usage`, `stop`) with `model`, `cost` and
+--- `route` (the order, what was tried and why, and what was left out), or
+--- an error of kind `routing` whose reason begins with its class
+--- (`retry:`, `pause:` or `stop:`)
+fn complete[c, req, cascade = false]
+    ruled = _ruled[c, req]
+    if ruled ne ''
+        return _with_route[ruled, 'rule', 0.0, '[]', '[]', '"rule"']
+    cached = _from_cache[c, req]
+    if cached ne ''
+        return cached
+    ch = choose[c, req]
+    if len[ch.order] eq 0
+        return error['pause: no model may answer: `ch.left_out`', 'routing']
+    order = ch.order
+    if cascade
+        small = []
+        large = []
+        for id in order
+            if _model_named[c, id].size eq 'small'
+                small = push[small, id]
+            else
+                large = push[large, id]
+        order = concat[small, large]
+    n = needs_of[req]
+    tried = []
+    k = 0
+    for id in order
+        if k lt c.attempts
+            k = k + 1
+            m = _model_named[c, id]
+            reply = _ask[c, m, req]
+            if not reply.ok
+                why = reply.reason
+                limited = 'rate limit' in lower[why] or '429' in why
+                h = _counted[id, false, limited]
+                tried = push[tried, '{"model": `encode[id]`, "outcome": "failed", "why": `encode[why]`}']
+                if classify[why] eq 'stop'
+                    glued = join[tried, ', ']
+                    return error['stop: `why` (tried `glued`)', 'routing']
+            else
+                refused = _unaccepted[req, reply]
+                if refused ne ''
+                    h = _counted[id, true, false]
+                    tried = push[tried, '{"model": `encode[id]`, "outcome": "refused", "why": `encode[refused]`}']
+                else
+                    h = _counted[id, true, false]
+                    a = json[reply]
+                    tin = int[a.usage.input]
+                    tout = int[a.usage.output]
+                    cost = _price[m, tin, tout]
+                    charged = _charge[c, n.tenant, n.workflow, id, cost, tin + tout]
+                    tried = push[tried, '{"model": `encode[id]`, "outcome": "answered"}']
+                    quoted = for x in order
+                        encode[x]
+                    glued_order = join[quoted, ', ']
+                    glued_tried = join[tried, ', ']
+                    out = _with_route[reply, id, cost, '[`glued_order`]', '[`glued_tried`]', ch.left_out]
+                    kept = _to_cache[c, req, out]
+                    return out
+    glued = join[tried, ', ']
+    return error['retry: every model failed or was refused: [`glued`]', 'routing']
+
+fn _with_route[reply, model, cost, order, tried, left_out]
+    t = trim[reply]
+    return '`slice[t, 0, len[t] - 1]`, "model": `encode[model]`, "cost": `cost`, "route": {"order": `order`, "tried": `tried`, "left_out": `left_out`}}'
+
+--- `request_of[talk, system = '', tools = [], task = 'default', tenant = 'default', workflow = '', tokens = 1024, extra = '']`:
+--- a request as JSON: the conversation (llm's shape), the system prompt,
+--- the tools as schemas (JSON texts), the task and who asks; `extra` (JSON
+--- object fields, without braces) adds `needs`, `region`, `floor`,
+--- `output_schema`, `pattern`, `pinned`, …
+fn request_of[talk, system = '', tools = [], task = 'default', tenant = 'default', workflow = '', tokens = 1024, extra = '']
+    glued = join[tools, ', ']
+    more = ''
+    if extra ne ''
+        more = ', `extra`'
+    return '{"talk": `encode[talk]`, "system": `encode[system]`, "tools": [`glued`], "task": `encode[task]`, "tenant": `encode[tenant]`, "workflow": `encode[workflow]`, "tokens": `tokens``more`}'
+
+--- ── the gateway as a service ──────────────────────────────────────────
+
+--- `gateway[c, port]`: the gateway served over HTTP (POST /complete a
+--- request, POST /explain one, GET /health): health, cool-downs and caches
+--- shared by every process that reaches it through a model of provider
+--- `remote` and `url` `http://127.0.0.1:<port>`; it runs until the program
+--- stops
+fn gateway[c, port]
+    remember['routing/served', c]
+    route['/complete', 'POST', _on_complete]
+    route['/explain', 'POST', _on_explain]
+    route['/health', _on_health]
+    serve[port]
+    return true
+
+fn _served[]
+    return recall['routing/served', config['[]']]
+
+fn _on_complete[req]
+    r = complete[_served[], req.body]
+    if r.ok
+        return respond[200, r]
+    why = r.reason
+    return respond[502, '{"error": `encode[why]`}']
+
+fn _on_explain[req]
+    return respond[200, explain[_served[], req.body]]
+
+fn _on_health[req]
+    parts = for m in catalog[_served[]]
+        '`encode[m.id]`: `health[m.id]`'
+    glued = join[parts, ', ']
+    return respond[200, '{`glued`}']
+
+fn _catalog_for_tests[]
+    return '[{"id": "small", "provider": "scripted", "cost_in": 0.25, "cost_out": 1.25, "latency_ms": 300, "quality": 0.6, "can": ["tools", "json"], "regions": ["eu", "us"], "zero_retention": true, "size": "small"}, {"id": "large", "provider": "scripted", "cost_in": 3.0, "cost_out": 15.0, "latency_ms": 1500, "quality": 0.9, "can": ["tools", "json", "vision"], "regions": ["us"], "size": "large"}, {"id": "other", "provider": "scripted", "cost_in": 1.0, "cost_out": 5.0, "quality": 0.7, "can": ["json"], "tenants": ["acme"]}]'
+
+test a_request_is_routed_by_filters_then_score[]
+    done = reset_health[]
+    c = config[_catalog_for_tests[], scripts = '{"small": ["fine"], "large": ["grand"], "other": ["x"]}']
+    e = json[explain[c, request_of[llm.ask['hi'], tenant = 'beta']]]
+    assert[len[e.order] eq 2]
+    assert[str[e.left_out[0].model] eq 'other']
+    assert[str[e.left_out[0].why] eq 'not allowed for tenant beta']
+    eu = json[explain[c, request_of[llm.ask['hi'], extra = '"region": "eu"']]]
+    assert[len[eu.order] eq 1]
+    assert[str[eu.order[0]] eq 'small']
+    vis = json[explain[c, request_of[llm.ask['hi'], extra = '"needs": ["vision"]']]]
+    assert[str[vis.order[0]] eq 'large']
+    high = json[explain[c, request_of[llm.ask['hi'], extra = '"floor": 0.8']]]
+    assert[len[high.order] eq 1]
+    assert[str[high.order[0]] eq 'large']
+    pinned = json[explain[c, request_of[llm.ask['hi'], extra = '"pinned": "small"']]]
+    assert[str[pinned.order[0]] eq 'small']
+    assert[len[pinned.order] eq 1]
+
+test a_failure_falls_back_and_a_bad_answer_is_refused[]
+    done = reset_health[]
+    c = config[_catalog_for_tests[], scripts = '{"large": [{"fail": "rate limit (429)"}, "second"], "small": ["{\\"name\\": \\"Ada\\"}"]}']
+    req = request_of[llm.ask['who?'], tenant = 'beta', task = 'extract']
+    r = json[complete[c, req]]
+    assert[str[r.model] eq 'small' or str[r.model] eq 'large']
+    order = json[explain[c, req]].order
+    first = complete[c, request_of[llm.ask['again'], tenant = 'beta', extra = '"pinned": "large"']]
+    assert[not first.ok]
+    h = json[health['large']]
+    assert[h.cooling eq true]
+    typed = json[complete[c, request_of[llm.ask['name?'], tenant = 'beta', extra = '"output_schema": {"type": "object", "required": ["name"]}']]]
+    assert[str[typed.model] eq 'small']
+    assert[str[typed.text] eq '{"name": "Ada"}']
+
+test rules_caches_budgets_and_cascades[]
+    done = reset_health[]
+    c = config[_catalog_for_tests[], scripts = '{"small": ["cheap answer"], "large": ["dear answer"]}', rules = '[{"match": "^ping$", "answer": "pong"}]', budgets = '{"beta": {"tokens": 30}}', threshold = 0.8]
+    p = json[complete[c, request_of[llm.ask['ping'], tenant = 'beta']]]
+    assert[str[p.text] eq 'pong']
+    assert[str[p.model] eq 'rule']
+    a = json[complete[c, request_of[llm.ask['what is the capital of France'], tenant = 'beta'], cascade = true]]
+    assert[str[a.model] eq 'small']
+    again = json[complete[c, request_of[llm.ask['what is the capital of France'], tenant = 'beta']]]
+    assert[str[again.route_note.cache] eq 'exact']
+    near = json[complete[c, request_of[llm.ask['what is the capital of France?'], system = 'be brief', tenant = 'beta']]]
+    assert[str[near.route_note.cache] eq 'semantic']
+    s = spent[c, 'beta']
+    assert[s.tokens gt 0]
+    spend_more = complete[c, request_of[llm.ask['a question long enough to cost tokens and spend the budget entirely'], tenant = 'beta']]
+    over = complete[c, request_of[llm.ask['and one more question after the budget is gone'], tenant = 'beta']]
+    assert[not over.ok]
+    assert[starts[over.reason, 'pause:']]
+    assert[classify['HTTP 503 from the provider'] eq 'retry']
+    assert[classify['400 invalid request'] eq 'stop']
+
+test the_ledger_is_kept_in_magpie[]
+    done = reset_health[]
+    dir = 'routing-test-ledger'
+    gone = rm[dir]
+    c = config[_catalog_for_tests[], scripts = '{"small": ["one"], "large": ["two"]}', ledger = dir]
+    a = complete[c, request_of[llm.ask['hello'], tenant = 'acme', workflow = 'leads']]
+    b = complete[c, request_of[llm.ask['hello there'], tenant = 'acme', workflow = 'leads']]
+    s = spent[c, 'acme']
+    w = spent[c, 'acme/leads']
+    assert[s.tokens gt 0]
+    assert[s.tokens eq w.tokens]
+    assert[s.cost gt 0.0]
+    gone_after = rm[dir]
+
+test quality_is_scored_by_its_wilson_interval[]
+    done = reset_health[]
+    assert[wilson_low[8, 10] gt 0.49 and wilson_low[8, 10] lt 0.5]
+    assert[wilson_high[8, 10] gt 0.94]
+    recorded = record_quality['small', 'triage', 2, 10]
+    c = config[_catalog_for_tests[], scripts = '{}']
+    e = json[explain[c, request_of[llm.ask['hi'], task = 'triage', tenant = 'beta', extra = '"floor": 0.5']]]
+    assert[len[e.order] eq 1]
+    assert[str[e.order[0]] eq 'large']

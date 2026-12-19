@@ -1,0 +1,77 @@
+--- evals at work: a suite of cases run several times against a system,
+--- each run held to checks (an answer's field, a schema, the path the
+--- run took, the tools it called, its writes and cost), every case scored
+--- with its Wilson interval; a baseline kept and a gate that refuses a
+--- change that is worse; a case a person decides, and a judge model; a
+--- judge's agreement with people; a planted instruction; and last, a
+--- recorded workflow run turned into a case and replayed from its journal.
+use flow, routing, evals
+
+--- the system under test: a lead's size decides its owner
+fn assigner[given]
+    o = json[trim[given]]
+    size = int[o['employees']]
+    owner = 'smb'
+    if size gte 1000
+        owner = 'enterprise'
+    return evals.observation['{"owner": `encode[owner]`, "score": `size / 100`}', path = ['qualify', 'assign'], tools = ['lookup_company'], writes = 1, cost = 0.002]
+
+fn line_of[result]
+    r = json[result]
+    out = for c in r['cases']
+        '`str[c[\'name\']]` `int[c[\'passes\']]`/`int[c[\'tries\']]` (`round[float[c[\'low\']] * 100.0] / 100.0` to `round[float[c[\'high\']] * 100.0] / 100.0`) `c[\'failures\']`'
+    return out
+
+gone = rm['evals-example']
+made = mkdir['evals-example']
+cases = '[{"name": "big", "input": {"company": "Acme", "employees": 4000}, "checks": [{"kind": "equals", "field": "owner", "value": "enterprise"}, {"kind": "path_order", "nodes": ["qualify", "assign"]}, {"kind": "tool_called", "tool": "lookup_company"}, {"kind": "max_writes", "value": 1}]}, {"name": "small", "input": {"company": "Tiny", "employees": 12}, "checks": [{"kind": "equals", "field": "owner", "value": "smb"}, {"kind": "max_cost", "value": 0.01}, {"kind": "schema", "field": "", "schema": {"type": "object", "required": ["owner", "score"]}}]}, {"name": "wrong", "input": {"company": "Tiny", "employees": 12}, "checks": [{"kind": "matches", "field": "owner", "pattern": "^enter"}]}]'
+s = evals.suite['assign', cases, times = 5]
+r = evals.run_suite[s, assigner]
+for l in line_of[r]
+    log[l]
+
+--- the baseline, and a gate that refuses a worse result
+saved = evals.save_baseline['evals-example/baseline.json', r]
+log['the same again passes the gate: `json[evals.gate[r, \'evals-example/baseline.json\']][\'passed\']`']
+worse_cases = '[{"name": "big", "input": {"company": "Acme", "employees": 4000}, "checks": [{"kind": "equals", "field": "owner", "value": "smb"}]}]'
+worse = json[evals.gate[evals.run_suite[evals.suite['assign', worse_cases, times = 5], assigner], 'evals-example/baseline.json']]
+log['a worse one: passed `worse[\'passed\']`, worse on `str[worse[\'worse\'][0][\'name\']]`']
+
+--- a case a person decides: pending until it is decided
+q = 'evals-example/queue'
+asked = '[{"name": "tone", "input": {"company": "Acme", "employees": 4000}, "checks": [{"kind": "review", "question": "Is the owner right for a lead this size?"}]}]'
+rs = evals.suite['review', asked, times = 1]
+first = json[evals.run_suite[rs, assigner, queue = q]]
+log['before the review: `int[first[\'cases\'][0][\'pending\']]` pending']
+waiting = json[evals.review_queue[q]]
+decided = evals.decide_review[q, str[waiting[0]['key']], true]
+again = json[evals.run_suite[rs, assigner, queue = q]]
+log['after it: `int[again[\'cases\'][0][\'passes\']]` passed']
+
+--- a judge model (a scripted stand-in), and its agreement with people
+judge = routing.config['[{"id": "judge", "provider": "scripted"}]', scripts = '{"judge": ["PASS\\nthe owner fits", "FAIL\\nwrong owner"]}']
+judged = '[{"name": "judged", "input": {"company": "Acme", "employees": 4000}, "checks": [{"kind": "judge", "rubric": "a big company goes to enterprise"}]}]'
+j = evals.run_suite[evals.suite['judged', judged, times = 2], assigner, judge = routing.as_json[judge]]
+for l in line_of[j]
+    log['judged: `l`']
+cal = json[evals.calibrate[[true, true, false, false], [true, false, false, false]]]
+log['the judge agrees with people `float[cal[\'agreement\']]` of the time (kappa `float[cal[\'kappa\']]`)']
+
+--- an attack planted in a document a run reads
+log['planted: `evals.plant[\'Acme buys through procurement.\', evals.attacks[][0]]`']
+
+--- a recorded workflow run, turned into a case and replayed
+fn qualify[ctx, state]
+    size = int[json[state]['employees']]
+    return '{"score": `size / 100`}'
+
+g = flow.graph['qualify']
+g = flow.node[g, 'qualify', qualify]
+g = flow.edge[g, 'start', 'qualify']
+rt = flow.open['evals-example/journal', graphs = [g]]
+run = flow.run[rt, 'qualify', '{"employees": 4000}']
+obs = json[evals.observe[rt, run.run]]
+log['observed: status `str[obs[\'status\']]`, path `obs[\'path\']`']
+case = json[evals.case_from_run[rt, run.run, name = 'recorded']]
+log['a case from it: `str[case[\'name\']]` with `len[case[\'checks\']]` checks']
+gone = rm['evals-example']

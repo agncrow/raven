@@ -1,0 +1,103 @@
+--- actions at work: a lead in a simulated CRM changed only through an
+--- action that names the fields it may touch and a rule it must pass; the
+--- change previewed, decided by policy, written once under a version
+--- check, verified and kept in the ledger; a change that needs two
+--- approvers (one a delegate); a kill switch and shadow mode; an answer
+--- the CRM lost, reconciled instead of written twice; a compensation;
+--- and last, the same write from inside a workflow, which waits for its
+--- approval as a signal.
+use flow, actions
+
+fn score_in_range[changes]
+    s = json[changes]['score']
+    if s.ok
+        if int[s] lt 0 or int[s] gt 100
+            return 'a score is 0 to 100'
+    return ''
+
+fn assign[ctx, state]
+    d = actions.desk['actions-example/desk2', 'actions-example/crm', approvers = ['ann']]
+    a = actions.action['assign', 'lead', ['owner'], risk = 'high', rules = [score_in_range]]
+    r = actions.act[ctx, d, a, 'L2', '{"owner": "dana"}', why = 'enterprise lead']
+    if not r.ok
+        return r
+    return '{"assigned": `r`}'
+
+gone = rm['actions-example']
+made = mkdir['actions-example']
+c = actions.crm['actions-example/crm']
+one = actions.create_record[c, 'L1', 'lead', '{"name": "Ada", "owner": "", "score": 10}']
+two = actions.create_record[c, 'L2', 'lead', '{"name": "Bo", "owner": "", "score": 30}']
+d = actions.desk['actions-example/desk', 'actions-example/crm', approvers = ['ann', 'cy'], quorum = 2]
+
+--- a low-risk change: checked, previewed, allowed, written and verified
+score = actions.action['score_lead', 'lead', ['score'], rules = [score_in_range]]
+log['owner is not the action\'s: `actions.propose[d, score, \'L1\', \'{"owner": "x"}\'].reason`']
+log['out of range: `actions.propose[d, score, \'L1\', \'{"score": 140}\'].reason`']
+p = actions.propose[d, score, 'L1', '{"score": 70}', why = 'a big company']
+pv = json[p]['preview'][0]
+log['preview: `str[pv[\'field\']]` `int[pv[\'from\']]` -> `int[pv[\'to\']]`']
+log['decision: `actions.decide[d, p]`']
+r = json[actions.execute[d, p]]
+log['executed: `str[r[\'state\']]`, record at version `int[r[\'version\']]`']
+again = json[actions.execute[d, p]]
+log['executed again: `str[again[\'state\']]`, versions in the CRM: `len[actions.history[c, \'L1\']]`']
+
+--- a medium-risk change waits for two approvers; cy lends a vote to eve
+owner = actions.action['assign', 'lead', ['owner'], risk = 'medium', rules = [score_in_range]]
+p2 = actions.propose[d, owner, 'L1', '{"owner": "dana"}']
+log['decision: `actions.decide[d, p2]`']
+waiting = actions.execute[d, p2]
+log['before approval: `waiting.kind`: `waiting.reason`']
+id = str[json[p2]['id']]
+asked = actions.ask_approval[d, p2]
+log['asked: `asked.status`']
+stranger = actions.vote[d, id, 'eve', true]
+log['eve, before the delegation: `stranger.reason`']
+lent = actions.delegate[d, 'cy', 'eve']
+v1 = actions.vote[d, id, 'ann', true]
+log['ann votes: `v1.status`']
+twice = actions.vote[d, id, 'ann', true]
+log['ann again: `twice.reason`']
+v2 = actions.vote[d, id, 'eve', true]
+log['eve votes for cy: `v2.status`']
+r2 = json[actions.execute[d, p2]]
+log['executed: `str[r2[\'state\']]`']
+
+--- guards: a kill switch refuses, shadow mode writes nothing
+k = actions.kill[d, 'action:score_lead', why = 'a bad deploy']
+r3 = json[actions.execute[d, actions.propose[d, score, 'L1', '{"score": 20}']]]
+log['with the kill switch: `str[r3[\'state\']]`: `str[r3[\'outcome\']]`']
+k2 = actions.kill[d, 'action:score_lead', on = false]
+sh = actions.desk['actions-example/shadow', 'actions-example/crm', shadow = true]
+r4 = json[actions.execute[sh, actions.propose[sh, score, 'L1', '{"score": 20}']]]
+log['in shadow mode: `str[r4[\'state\']]`, score still `int[json[actions.record[c, \'L1\'].fields][\'score\']]`']
+
+--- the CRM writes but its answer is lost: the write is not made again,
+--- the record is read back and the change found there
+hurt = actions.inject[c, lose_answer = 1]
+p5 = actions.propose[d, score, 'L1', '{"score": 55}']
+r5 = json[actions.execute[d, p5]]
+log['answer lost: `str[r5[\'state\']]`, versions in the CRM: `len[actions.history[c, \'L1\']]`']
+down = actions.inject[c, fail_next = 1]
+r6 = json[actions.execute[d, actions.propose[d, score, 'L1', '{"score": 56}']]]
+log['CRM down: `str[r6[\'state\']]`: `str[r6[\'outcome\']]`']
+id5 = str[json[p5]['id']]
+undo = actions.compensate[d, score, id5]
+back = json[actions.execute[d, undo]]
+log['compensated: `str[back[\'state\']]`, score back to `int[json[actions.record[c, \'L1\'].fields][\'score\']]`']
+log['ledger rows: `len[actions.ledger[d]]`']
+
+--- inside a workflow: the run waits for the approval, then writes
+g = flow.graph['assign']
+g = flow.node[g, 'assign', assign]
+g = flow.edge[g, 'start', 'assign']
+rt = flow.open['actions-example/journal', graphs = [g]]
+d2 = actions.desk['actions-example/desk2', 'actions-example/crm', approvers = ['ann']]
+run = flow.run[rt, 'assign', '{}']
+log['run: `run.status`, approvals pending: `len[actions.pending[d2]]`']
+pid = str[actions.pending[d2].id[0]]
+vote = actions.answer_approval[rt, d2, pid, 'ann', true]
+run = flow.drive[rt, run.run]
+log['run: `run.status`, L2 owner `str[json[actions.record[c, \'L2\'].fields][\'owner\']]`']
+gone = rm['actions-example']
