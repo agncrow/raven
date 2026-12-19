@@ -1,0 +1,97 @@
+--- a worker of tests/journal.py, in a process of its own, reaching the
+--- journal through a Magpie door; its arguments say what it does:
+--- `race <journal> <run> <me>`: read the run's header, say so with a file
+--- `ready-<me>`, wait for the driver's file `go`, then claim the run from
+--- the header it read — of two racers, one wins.
+--- `work <journal> <run> <me> <ms> <calls> <stall>`: claim the run for
+--- `ms` milliseconds (waiting while another worker's lease runs), replay
+--- its calls, run each one the journal does not hold completed — a call's
+--- effect is a file `effect-<me>-<k>`, what the journal guards — and end
+--- the run. In call `stall` (0 for none) it writes `inside-<me>-<k>` once
+--- its effect is made and waits for a file `release`, as a slow call
+--- would, while its lease runs out.
+use journal
+
+fn _wait_for[path]
+    while not exists[path]
+        sleep[10]
+    return path
+
+--- the call the journal guards: its effect a file, its result k squared
+fn _square[me, k]
+    made = write['effect-`me`-`k`', '`k`']
+    return '`k * k`'
+
+--- whether a claim was refused because another worker holds the run (the
+--- reason handed, not the refusal: a call handed a failure is that failure)
+fn _held[why, run]
+    return starts[why, 'run `run` is held by']
+
+fn race[url, run, me]
+    h = journal.status_of[url, run]
+    if not h.ok
+        return h
+    said = write['ready-`me`', me]
+    waited = _wait_for['go']
+    l = journal.take[url, h, me, 60000]
+    if not l.ok
+        return l
+    return 'won `run` with token `l.token`'
+
+fn work[url, run, me, ms, calls, stall]
+    l = journal.claim[url, run, me, ms]
+    if not l.ok
+        if _held[l.reason, run]
+            log['`me`: `run` is held by another worker: waiting']
+        while not l.ok and _held[l.reason, run]
+            sleep[50]
+            l = journal.claim[url, run, me, ms]
+    if not l.ok
+        return l
+    held = l
+    log['`me`: claimed `run` with token `held.token`']
+    f = journal.entries[url, run]
+    if not f.ok
+        return f
+    k = 1
+    while k lte calls
+        r = journal.result_of[f, k, 'square']
+        if r.ok
+            log['`me`: call `k` answered from the journal: `r`']
+        else
+            if r.reason ne 'new' and r.reason ne 'started'
+                return r
+            if r.reason eq 'started'
+                log['`me`: call `k` was begun and never ended: it runs again']
+            s = journal.append[held, 'call.started', k, 'square', '`k`']
+            if not s.ok
+                return s
+            out = _square[me, k]
+            if k eq stall
+                marked = write['inside-`me`-`k`', '']
+                waited = _wait_for['release']
+            c = journal.append[s, 'call.completed', k, 'square', out]
+            if not c.ok
+                return c
+            log['`me`: call `k` ran: `out`']
+            held = c
+        k = k + 1
+    ended = journal.finish[held, 'done', 'squares of 1 to `calls`']
+    if not ended.ok
+        return ended
+    return 'finished `run`'
+
+given = args[]
+what = given[0]
+if what eq 'race'
+    got = race[given[1], given[2], given[3]]
+    if got.ok
+        log['`given[3]`: `got`']
+    else
+        log['`given[3]`: `got.reason`']
+if what eq 'work'
+    done = work[given[1], given[2], given[3], int[given[4]], int[given[5]], int[given[6]]]
+    if done.ok
+        log['`given[3]`: `done`']
+    else
+        log['`given[3]`: `done.reason`']

@@ -14,6 +14,7 @@ the protocol, and the examples answer from recorded fixtures.
 |---|---|
 | [`packages/llm`](packages/llm/REFERENCE.md) | a model as a connection: conversations, replies, tools as the functions themselves, a reply followed piece by piece, embeddings, and the agent loop `act` — gates, limits, compaction, skills, subagents, MCP servers' tools |
 | [`packages/mcp`](packages/mcp/REFERENCE.md) | the Model Context Protocol, revision 2026-07-28: a client of other programs' tools over Streamable HTTP and stdio, and a Crow program's functions served as tools, in a route or over its own standard streams |
+| [`packages/journal`](packages/journal/REFERENCE.md) | a run's journal on a [Magpie](https://github.com/agncrow/magpie) log, fenced: runs claimed under a lease, entries written under its fencing token, a worker's run finished by another after it died — phase 0 of durable runs ([docs/journal-spike.md](docs/journal-spike.md)). It brings Magpie, which is under the Business Source License 1.1, not this repository's licenses, and its tests need a Magpie checkout beside this one (`../magpie`) |
 
 A program installs a package as any dependency (llm brings mcp with it, at
 the same tag) and calls it qualified. Raven needs crow 0.9.0 or later: on an
@@ -46,8 +47,9 @@ log[done.steps]
 `./test.sh [crow]` runs every suite against a crow binary: the packages'
 tests and examples, the book's programs, the parity programs and the
 refusals in both modes, the packages driven against stand-in servers
-(`tests/model.py`, `tests/mcp.py`, Python's standard library alone), and
-the examples' tests from their fixtures.
+(`tests/model.py`, `tests/mcp.py`, Python's standard library alone), the
+journal's workers in separate processes through a Magpie door
+(`tests/journal.py`), and the examples' tests from their fixtures.
 
 The book's chapters are [docs/book/src/llm.md](docs/book/src/llm.md) and
 [docs/book/src/mcp.md](docs/book/src/mcp.md), every block run in both

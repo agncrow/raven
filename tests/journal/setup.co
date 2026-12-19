@@ -1,0 +1,17 @@
+--- the journal of tests/journal.py made and its runs queued:
+--- `setup <journal> <run>...`
+use journal
+
+given = args[]
+url = given[0]
+opened = journal.prepare[url]
+if opened.ok
+    log['journal opened']
+else
+    log['journal: `opened.reason`']
+for i in range[1, len[given]]
+    made = journal.create[url, given[i], '{"task": "squares"}']
+    if made.ok
+        log['created `given[i]`']
+    else
+        log['`given[i]`: `made.reason`']

@@ -5,9 +5,12 @@
 # compiled), the refusals in both modes and the language server, the
 # packages driven against stand-in servers (tests/model.py: a model
 # speaking both wire formats; tests/mcp.py: MCP clients and servers over
-# HTTP and stdio), and the two examples' tests from their recorded
-# fixtures in both modes — the RAG example's where a Pie checkout lies
-# beside this one (../pie), whose vectors and retrieval packages it uses.
+# HTTP and stdio), the journal's workers in separate processes through a
+# Magpie door (tests/journal.py: a Magpie checkout beside this one,
+# ../magpie, or the one MAGPIE names), and the two examples' tests from
+# their recorded fixtures in both modes — the RAG example's where a Pie
+# checkout lies beside this one (../pie), whose vectors and retrieval
+# packages it uses.
 # Usage: ./test.sh [path to crow]   (the crow on the PATH by default)
 set -u
 CROW=${1:-crow}
@@ -27,6 +30,7 @@ step parity "$CROW" test --parity
 step errors "$CROW" test --errors
 step model python3 tests/model.py "$CROW"
 step mcp python3 tests/mcp.py "$CROW"
+step journal python3 tests/journal.py "$CROW"
 agent() {
     (cd examples/agent && "$CROW" test agent/store.co && "$CROW" test agent/judge.co && "$CROW" test --fixtures agent/support.co && "$CROW" test --fixtures agent/trace.co && "$CROW" test --fixtures agent/chat.co && "$CROW" test --fixtures --compiled agent/trace.co && "$CROW" test --fixtures --compiled agent/chat.co)
 }

@@ -1,0 +1,95 @@
+--- the journal's costs, for tests/journal.py --measure: `bench <journal>
+--- <run> <n> <how>` creates and claims a run, writes `n` entries to it,
+--- reads the run's entries back, merges the log and reads them again, and
+--- prints each step's seconds, and each block of 100 writes' seconds.
+--- `how` is `append` (the journal's fenced append: a commit each, checked
+--- against the run's header and durable before it answers), `batch` (the
+--- same rows as Magpie batches, durable and not checked) or `put` (the
+--- same rows put, then one sync for them all). The journal is a directory
+--- (this process its writer) or a door's URL.
+use journal
+use magpie
+use frame
+
+--- an entry as the journal writes one (its columns, of their kinds)
+fn _row[run, seq]
+    return frame.new[run = [run], seq = [seq], event = ['call.completed'], call = [seq], name = ['step'], payload = ['`seq`'], owner = ['bench'], token = [1], until = [0], status = [''], at = [0]]
+
+fn _seconds[t0, t1]
+    return float[t1] - float[t0]
+
+--- `n` entries appended to the run under the fence, one commit each;
+--- answers the lease, which the next write is fenced by
+fn _appended[l, n]
+    held = l
+    k = 1
+    t0 = now[]
+    while k lte n
+        moved = journal.append[held, 'call.completed', k, 'step', '`k`']
+        if not moved.ok
+            return error[moved.reason]
+        held = moved
+        if k % 100 eq 0
+            t1 = now[]
+            log['block `k / 100` `_seconds[t0, t1]`']
+            t0 = t1
+        k = k + 1
+    return held
+
+--- entries `from` to `from + n - 1` written as batches, or put and
+--- synced once
+fn _written[url, run, from, n, how]
+    k = from
+    t0 = now[]
+    while k lt from + n
+        if how eq 'batch'
+            at = magpie.batch[url, _row[run, k]]
+            if not at.ok
+                return at
+        else
+            at = magpie.put[url, _row[run, k]]
+            if not at.ok
+                return at
+        if (k - from + 1) % 100 eq 0
+            t1 = now[]
+            log['block `(k - from + 1) / 100` `_seconds[t0, t1]`']
+            t0 = t1
+        k = k + 1
+    if how eq 'put'
+        synced = magpie.sync[url]
+        if not synced.ok
+            return synced
+    return n
+
+given = args[]
+url = given[0]
+run = given[1]
+n = int[given[2]]
+how = given[3]
+opened = journal.prepare[url]
+made = journal.create[url, run, '{}']
+l = journal.claim[url, run, 'bench', 3600000]
+t0 = now[]
+held = l
+if how eq 'append'
+    held = _appended[l, n]
+else
+    wrote = _written[url, run, 1, n, how]
+t1 = now[]
+f = journal.entries[url, run]
+t2 = now[]
+merged = magpie.merge[url]
+t3 = now[]
+g = journal.entries[url, run]
+t4 = now[]
+--- a hundred more once the log is merged
+if how eq 'append'
+    more = _appended[held, 100]
+else
+    more = _written[url, run, n + 1, 100, how]
+t5 = now[]
+log['wrote `len[f]` `_seconds[t0, t1]`']
+log['entries `len[f]` `_seconds[t1, t2]`']
+log['merge `len[merged] gt 0` `_seconds[t2, t3]`']
+log['entries_merged `len[g]` `_seconds[t3, t4]`']
+log['after_merge 100 `_seconds[t4, t5]`']

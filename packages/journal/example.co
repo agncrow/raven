@@ -1,0 +1,58 @@
+--- journal at work in one process: a run created, two workers racing to
+--- claim it, the winner's lease running out mid-call and a second worker
+--- taking the run over, the first worker's late write refused, and the
+--- run's calls replayed from the journal (the completed one answered, the
+--- one in flight run again) before the run ends in one commit.
+--- tests/journal.py does the same with workers in separate processes,
+--- through a Magpie door.
+use journal
+
+d = 'journal-example'
+gone = rm[d]
+opened = journal.prepare[d]
+log['journal opened at position `opened`']
+created = journal.create[d, 'r1', '{"task": "count to three"}']
+log['run r1 created at position `created`']
+
+--- two workers read the run's header, then both claim it
+ha = journal.status_of[d, 'r1']
+hb = journal.status_of[d, 'r1']
+a = journal.take[d, ha, 'A', 0]
+b = journal.take[d, hb, 'B', 30000]
+log['A: claimed with token `a.token`']
+log['B: `b.reason`']
+
+--- A completes its first call and begins its second, then stalls past
+--- its lease (0 ms here)
+a1 = journal.append[a, 'call.started', 1, 'step', 'one']
+a2 = journal.append[a1, 'call.completed', 1, 'step', '1']
+a3 = journal.append[a2, 'call.started', 2, 'step', 'two']
+
+--- B takes the run over and replays it
+c = journal.claim[d, 'r1', 'B', 30000]
+log['B: claimed with token `c.token`, writing from sequence `c.seq`']
+f = journal.entries[d, 'r1']
+one = journal.result_of[f, 1, 'step']
+two = journal.result_of[f, 2, 'step']
+three = journal.result_of[f, 3, 'step']
+log['B: call 1 from the journal: `one`']
+log['B: call 2 is `two.reason`, so it runs again']
+log['B: call 3 is `three.reason`']
+
+--- A wakes up and writes its call's end: refused
+late = journal.append[a3, 'call.completed', 2, 'step', '2']
+said = split[late.reason, ' after position'][0]
+log['A: `said`']
+
+c1 = journal.append[c, 'call.started', 2, 'step', 'two']
+c2 = journal.append[c1, 'call.completed', 2, 'step', '2']
+c3 = journal.append[c2, 'call.started', 3, 'step', 'three']
+c4 = journal.append[c3, 'call.completed', 3, 'step', '3']
+ended = journal.finish[c4, 'done', '1 2 3']
+h = journal.status_of[d, 'r1']
+log['run r1: `str[h.status[0]]`, held last by `str[h.owner[0]]` with token `int[h.token[0]]`']
+
+rows = journal.entries[d, 'r1']
+for i in range[len[rows]]
+    log['  `int[rows.seq[i]]` `str[rows.event[i]]` call `int[rows.call[i]]` by `str[rows.owner[i]]` (token `int[rows.token[i]]`): `str[rows.payload[i]]`']
+gone = rm[d]
