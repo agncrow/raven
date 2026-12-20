@@ -4,7 +4,7 @@
 - [Installing](installing.md)
 - [A language model as a connection](llm.md)
 - [The Model Context Protocol](mcp.md)
-- [Honeyguide in Raven](honeyguide-in-raven.md)
+- [How Raven is built](design.md)
 - [Performance](performance.md)
 - [Reference](reference/index.md)
   - [journal](reference/journal.md)

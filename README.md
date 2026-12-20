@@ -11,10 +11,9 @@ in `crow run -i` and `crow run`, and no test needs a model: stand-in
 servers speak the wire formats, and the examples answer from scripted or
 recorded models.
 
-Raven carries over every part of [Honeyguide](https://github.com/agncrow/honeyguide),
-a Python framework with the same five areas; [docs/honeyguide-in-raven.md](docs/honeyguide-in-raven.md)
-maps one to the other, and [docs/performance.md](docs/performance.md)
-measures both. The article and the book are at
+[docs/design.md](docs/design.md) says which package does what and where
+each keeps its state, and [docs/performance.md](docs/performance.md)
+measures Raven interpreted and compiled. The article and the book are at
 [agncrow.github.io/raven](https://agncrow.github.io/raven/).
 
 | Package | What it is |
@@ -54,7 +53,7 @@ log[done.steps]
 
 | Example | What it is |
 |---|---|
-| [`examples/lead-assignment`](examples/lead-assignment) | Honeyguide's reference application: two agents qualify an inbound lead and give it an owner in a simulated CRM, with governed writes, memory, routing and three evaluation suites, its output checked in both modes |
+| [`examples/lead-assignment`](examples/lead-assignment) | the reference application: two agents qualify an inbound lead and give it an owner in a simulated CRM, with governed writes, memory, routing and three evaluation suites, its output checked in both modes |
 | [`examples/agent`](examples/agent/README.md) | a support agent over a shop's orders: three tools, a gate on refunds, the runs traced to a database, evals with a model as the judge, and pages that ask the agent and show its traces |
 | [`examples/rag`](examples/rag/README.md) | a page that answers from a folder of notes: chunks embedded and ranked with BM25 beside them, the model asked with what was found — over Pie's `vectors` and `retrieval` packages, so it needs a [Pie](https://github.com/agncrow/pie) checkout beside this one (`../pie`) |
 

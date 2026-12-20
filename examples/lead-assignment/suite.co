@@ -1,4 +1,4 @@
---- Lead assignment's evaluation suites, as Honeyguide's example has them:
+--- Lead assignment's three evaluation suites:
 ---
 ---   * routing: does every kind of lead get the owner the routing rules
 ---     give it, and nothing else? Each case runs three times; the result

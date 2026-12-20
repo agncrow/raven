@@ -11,9 +11,9 @@ tells a better change from luck.
 Its state lives in [Magpie](https://github.com/agncrow/magpie), an append-only
 log with keyed reads, keyword postings and vectors, also written in Crow.
 
-Raven started as a port of Honeyguide, a Python framework with the same five
-areas. [Honeyguide in Raven](honeyguide-in-raven.md) maps one to the other;
-[Performance](performance.md) measures both.
+[How Raven is built](design.md) says which package does what and where
+each keeps its state; [Performance](performance.md) measures Raven
+interpreted and compiled.
 
 Every package runs the same interpreted (`crow run -i`, for a quick edit and
 run) and compiled (`crow run` or `crow build`, a native binary): each

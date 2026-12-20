@@ -50,7 +50,7 @@ jobs:
           cp assets/raven.svg assets/favicon.ico assets/apple-touch-icon.png assets/raven-social.png out/
           cp -R docs/book/crow-site/. out/book/
           cp assets/favicon.ico assets/apple-touch-icon.png out/book/
-          test -s out/index.html && test -s out/book/index.html && test -s out/book/honeyguide-in-raven.html
+          test -s out/index.html && test -s out/book/index.html && test -s out/book/design.html
           n=$(find out/book -name '*.html' | wc -l); echo "$n book pages"; test "$n" -ge 15
       # the site as the one commit of gh-pages (no history kept: each push
       # is the whole site), served as it is written (.nojekyll)

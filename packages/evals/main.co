@@ -1,5 +1,5 @@
---- `use evals`: evaluation — Honeyguide's suites, checks, intervals and
---- gate, written in Crow. A suite is a list of cases (JSON, written by
+--- `use evals`: evaluation — suites, checks, intervals and a gate,
+--- written in Crow. A suite is a list of cases (JSON, written by
 --- hand or read from a file); each is run several times against a
 --- system: a workflow on a Raven runtime, or any function of the case's
 --- input. What a run did is an observation — its answer, the path of nodes

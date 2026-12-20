@@ -1,8 +1,8 @@
 # Durable runs, phase 0: a fenced journal on Magpie
 
 2026-12-18. A spike, on the branch `journal`: can the journal that makes
-honeyguide's runs durable (the Python framework, agncrow/honeyguide) be
-written in Crow over Magpie, as a package of this repository? This phase
+an agent's runs durable be written in Crow over Magpie, as a package of
+this repository? This phase
 tests the journal alone: claims and their fence, a race between two
 processes, a worker killed in the middle of a run, and what a write costs.
 The agent loop does not use it yet.
@@ -44,8 +44,8 @@ That one check is the whole protocol:
 - **A heartbeat** rewrites the header with a later `until` and moves the
   worker's fence to it.
 - **The end** is one commit of two rows, the last entry and the header
-  marked `done` or `failed`. It is atomic, as honeyguide writes a
-  superstep's event and its checkpoint in one statement.
+  marked `done` or `failed`. It is atomic: the last event and the
+  run's end land together or not at all.
 - **A takeover** reads the run's entries after its claim, never before.
   Every write of an earlier holder is behind the claim, and the fence
   refuses any after it, so the entries read are complete and the next
@@ -60,19 +60,19 @@ Across processes, the log has one writing process: a Magpie door
 use its URL (`http://127.0.0.1:9000/journal`). Every journal function
 takes a directory or such a URL.
 
-What maps to what in honeyguide (its runtime's store.py):
+What each part of a durable run is in the journal:
 
-| honeyguide (Python; SQLite or Postgres) | journal (Crow, Magpie) |
+| A durable run needs | journal (Crow, Magpie) |
 |---|---|
-| the run's `hg_runs` row: status, `lease_owner`, `lease_token`, `lease_expires_at` | the header at `seq` 0 |
-| `hg_journal`, by run and sequence | the entries at `seq` 1, 2, … |
-| a claim: `lease_token = lease_token + 1` on a runnable run (`FOR UPDATE SKIP LOCKED` on Postgres) | `take`: a commit checked against the header's position |
-| each append fenced by `lease_owner = :owner AND lease_token = :token` | each write a commit with `seen` the worker's fence |
+| a run's status and who holds it, under a lease with a fencing token | the header at `seq` 0 |
+| its calls, in order | the entries at `seq` 1, 2, … |
+| one worker at a time to claim a runnable run | `take`: a commit checked against the header's position |
+| every write refused to a worker that lost its lease | each write a commit with `seen` the worker's fence |
 | a lease of 30 s, a heartbeat every 10 s | `beat[l, ms]`, between calls |
-| `LeaseLostError` | `lease lost: …` (kind `journal`) |
-| `NonDeterminismError` | `result_of`'s `nondeterminism: …` |
+| an error for a lost lease | `lease lost: …` (kind `journal`) |
+| an error when a run's code no longer matches its record | `result_of`'s `nondeterminism: …` |
 | a call started and never ended runs again | `result_of`'s `started` |
-| a superstep's event and its checkpoint in one statement | `finish`'s two rows in one commit |
+| the last event and the run's end written together | `finish`'s two rows in one commit |
 
 ## What the tests show
 
@@ -96,8 +96,8 @@ mode as its workers:
   written after the lease's end. It answers calls 1 and 2 from the
   journal, so their effects are made once, by A. It runs call 3 again and
   calls 4 and 5, and ends the run. The effects made are A's 1, 2 and 3
-  and B's 3, 4 and 5: the call that was in flight ran twice, as in
-  honeyguide, where a call that cannot run twice escalates instead.
+  and B's 3, 4 and 5: the call that was in flight ran twice. (In `flow`,
+  a call that cannot run twice is marked `once` and escalates instead.)
 - **A stalled worker.** A stalls inside its second call, past its lease.
   B takes the run over and ends it. A, woken, writes its call's end, and
   the write is refused: `lease lost: run s1 was taken over after position
@@ -257,8 +257,8 @@ Phase 1 would add:
 - checkpoints;
 - a queue of runs and a worker that takes from it;
 - approvals, a run waiting on a person;
-- honeyguide's records (`honeyguide.trace/v1` and the four other RFCs),
-  so the two implementations read each other's runs.
+- traces exported in a standard shape (OpenTelemetry), so other tools
+  read a run.
 
 After that, the agent loop's `trail` (docs/agents-design.md, "Durable
 runs"), with examples/agent as its first user.

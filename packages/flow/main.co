@@ -1,5 +1,5 @@
 --- `use flow`: durable agent workflows on a fenced journal (Raven's
---- `journal`, on Magpie) — Honeyguide's orchestration and durable
+--- `journal`, on Magpie) — orchestration and durable
 --- execution, written in Crow. A graph of nodes, each a function of the run
 --- (`ctx`) and its state, joined by edges, routers and joins; agents as
 --- nodes; a runtime that runs a graph in supersteps and writes every call a
@@ -11,8 +11,8 @@
 --- workers; versions pin a run to the graph it started on; the journal is
 --- read back as a trace, replayed, forked and compared. A package, called
 --- qualified (`flow.graph`, `flow.run`, `flow.step`, …); REFERENCE.md lists
---- every function, and docs/honeyguide-in-raven.md says how it maps to
---- Honeyguide.
+--- every function, and docs/design.md says how it fits with the other
+--- packages.
 use sys
 use memory
 use frame as fr
@@ -718,7 +718,7 @@ fn step[ctx, name, f, arg, once = false, retries = 0, backoff = 0.1]
 --- visit run again answers the completed ones from the journal and makes
 --- only the rest. Answers their results as a list, in the inputs' order.
 --- (Crow keeps a program's effects in the order written, so the calls are
---- made one after another; what Honeyguide's side-by-side calls promise,
+--- made one after another; what matters for calls started together,
 --- each made once whatever dies, holds)
 fn steps[ctx, name, f, inputs, once = false]
     out = []
@@ -1652,7 +1652,7 @@ fn _agent_loop[ctx, a, talk_text]
 --- untrusted text `given` read by a model that has no tools and may only answer
 --- values of a closed `shape` — a JSON Schema whose fields are numbers,
 --- truths or texts from an `enum` — so whatever the text says, only a
---- value of a declared kind gets out (Honeyguide's quarantine block). The
+--- value of a declared kind gets out (a quarantine block). The
 --- answer is checked against the shape and asked again twice at most; it
 --- is journaled as a model call, and the run's trust is not lowered by it.
 --- A shape with a free text field is refused

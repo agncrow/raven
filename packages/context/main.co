@@ -1,5 +1,5 @@
---- `use context`: memory and retrieval for agents — Honeyguide's context
---- layer, written in Crow on Magpie. Items (facts, episodes, summaries)
+--- `use context`: memory and retrieval for agents — written
+--- in Crow on Magpie. Items (facts, episodes, summaries)
 --- live in a Magpie log beside the journal, each written as a version of
 --- its id, with the tenant, the access list, the account, the person it is
 --- about, its trust label and where it came from (the run and the step).

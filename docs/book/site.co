@@ -76,7 +76,7 @@ fn chapter_text[path]
     if starts[path, 'reference/'] and path ne 'reference/index.md'
         name = replace[slice[path, 10, len[path]], '.md', '']
         t = read['packages/`name`/REFERENCE.md']
-    else if path eq 'honeyguide-in-raven.md' or path eq 'performance.md'
+    else if path eq 'design.md' or path eq 'performance.md'
         t = read['docs/`path`']
     else if path eq 'reference/index.md'
         t = '# Reference\n\nEvery function of every package, as its REFERENCE.md lists it.\n'
@@ -84,10 +84,10 @@ fn chapter_text[path]
         t = read['docs/book/src/`path`']
     for p in ['journal', 'flow', 'actions', 'context', 'routing', 'evals', 'llm', 'mcp']
         t = replace[t, '](../packages/`p`/REFERENCE.md)', '](reference/`p`.html)']
-        t = replace[t, '](../../docs/honeyguide-in-raven.md)', '](../honeyguide-in-raven.html)']
+        t = replace[t, '](../../docs/design.md)', '](../design.html)']
     t = replace[t, '](performance.md)', '](performance.html)']
     t = replace[t, '](../', '](https://github.com/agncrow/raven/blob/main/']
-    t = replace[t, '](honeyguide-in-raven.md)', '](honeyguide-in-raven.html)']
+    t = replace[t, '](design.md)', '](design.html)']
     return t
 
 --- the mark's version: the first eight hex digits of its bytes' hash, so

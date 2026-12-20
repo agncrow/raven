@@ -142,7 +142,6 @@ ul.plain li, ol.plain li { margin: 7px 0; }
   <p class="lede">A language model that only answers questions can be wrong without lasting harm. A model that assigns a lead, closes a ticket or updates a contract changes a record that people and other systems depend on.</p>
   <p class="intro">Such a workflow has to survive the process that runs it, keep a model from writing what nobody approved, remember what it may and may not show, choose a model per call within a budget, and tell a better change from luck. These are usually five systems glued together: a workflow engine, a policy and approval service, a vector store, a model gateway and an evaluation harness.</p>
   <p class="intro key"><b>Raven is those five as Crow packages that share one storage engine.</b> Runs, the action ledger, approvals, memory and the evaluation records are Magpie logs. A program that uses them is one Crow program: it runs interpreted while you work on it and compiled when you ship it, and prints the same lines either way.</p>
-  <p class="intro">Raven began as a port of Honeyguide, a Python framework with the same five areas. Every feature Honeyguide lists is in Raven, or is listed below with the reason it is not.</p>
 
   <figure>
   <div class="scroll">
@@ -178,7 +177,7 @@ ul.plain li, ol.plain li { margin: 7px 0; }
     <div class="toc-part"><a class="toc-head" href="#part1">Part 1 · The problem</a><a href="#problem">Agents on live records</a><a href="#why-crow">Why Crow and Magpie</a></div>
     <div class="toc-part"><a class="toc-head" href="#part2">Part 2 · The packages</a><a href="#flow">Durable runs</a><a href="#actions">Governed writes</a><a href="#context">Memory</a><a href="#routing">Choosing a model</a><a href="#evals">Evaluation</a></div>
     <div class="toc-part"><a class="toc-head" href="#part3">Part 3 · In practice</a><a href="#example">A small example</a><a href="#reference-app">The reference application</a><a href="#performance">Performance</a></div>
-    <div class="toc-part"><a class="toc-head" href="#part4">Part 4 · Status</a><a href="#honeyguide">What came over from Honeyguide</a><a href="#limits">Current limits</a><a href="#availability">Availability</a></div>
+    <div class="toc-part"><a class="toc-head" href="#part4">Part 4 · Status</a><a href="#limits">Current limits</a><a href="#availability">Availability</a></div>
   </nav>
 </header>
 
@@ -204,7 +203,7 @@ ul.plain li, ol.plain li { margin: 7px 0; }
 <section class="prose" id="why-crow">
 <h3>Why Crow and Magpie</h3>
 <p><a href="https://github.com/agncrow/crow">Crow</a> is a small language with one property that matters here: the same program runs under an interpreter and as a native binary, and its test suite holds the two to the same output. A workflow is developed with <code>crow run -i</code>, where an edit takes effect at once, and deployed with <code>crow build</code>. Raven's own tests run every package and example both ways.</p>
-<p><a href="https://agncrow.github.io/magpie/">Magpie</a> is a storage engine written in Crow: an ordered log of batches with keyed reads, keyword search and vectors from the same files. Honeyguide needed Postgres for its journal, a vector extension for memory and a separate store for spend. Raven puts all of them in Magpie logs, so one process with a directory is a complete deployment, and a Magpie door serves the same logs over HTTP when workers run in several processes.</p>
+<p><a href="https://agncrow.github.io/magpie/">Magpie</a> is a storage engine written in Crow: an ordered log of batches with keyed reads, keyword search and vectors from the same files. A workflow engine usually needs a database for its journal, a vector store for memory and another store for spend. Raven puts all of them in Magpie logs, so one process with a directory is a complete deployment, and a Magpie door serves the same logs over HTTP when workers run in several processes.</p>
 <p>Errors in Crow are values: a failed call answers an error with a reason and a kind instead of throwing. That makes "retry, pause or stop" a property of the error a workflow already holds.</p>
 </section>
 
@@ -248,7 +247,7 @@ ul.plain li, ol.plain li { margin: 7px 0; }
 <div class="part" id="part3">
 <div class="part-num">Part 3</div>
 <h2>In practice</h2>
-<p>A program, the reference application, and measurements against Honeyguide.</p>
+<p>A program, the reference application, and what it costs to run.</p>
 </div>
 
 <section id="example">
@@ -300,30 +299,30 @@ completed {"amount":40,"refunded":40}</code></pre>
 
 <section class="prose" id="reference-app">
 <h3>The reference application</h3>
-<p><code>examples/lead-assignment</code> qualifies an inbound lead and gives it an owner, against the simulated CRM: two agents and the code between them, governed writes with policy and approval, memory, model routing, and Honeyguide's three evaluation suites (routing cases with a baseline and gate, recorded runs replayed, and attacks with gullible models). Its models are scripted, so it runs without a key, and its output is checked line for line, interpreted and compiled.</p>
+<p><code>examples/lead-assignment</code> qualifies an inbound lead and gives it an owner, against the simulated CRM: two agents and the code between them, governed writes with policy and approval, memory, model routing, and three evaluation suites (routing cases with a baseline and gate, recorded runs replayed, and attacks with gullible models). Its models are scripted, so it runs without a key, and its output is checked line for line, interpreted and compiled.</p>
 </section>
 
 <section id="performance">
 <h3>Performance</h3>
 <div class="prose">
-<p>Honeyguide in Python against Raven, interpreted and compiled, on the same workloads, measured on an Apple M4 Max on December 19, 2026. Each figure is the median of three runs on a machine that was not idle.</p>
+<p>Raven interpreted and compiled, on the same workloads, measured on an Apple M4 Max on December 19, 2026. Each figure is the median of three runs on a machine that was not idle.</p>
 </div>
 <div class="tablewrap">
 <p class="tablecap"><span class="tag measured">Measured</span>December 19, 2026</p>
 <table class="prose-table">
-<thead><tr><th>Workload</th><th class="n">Honeyguide</th><th class="n">Raven interpreted</th><th class="n">Raven compiled</th></tr></thead>
+<thead><tr><th>Workload</th><th class="n">Raven interpreted</th><th class="n">Raven compiled</th></tr></thead>
 <tbody>
-<tr><td>Durable steps, per superstep</td><td class="n">0.48 ms · 22.2 ms full sync</td><td class="n">91.7 ms</td><td class="n">49.3 ms</td></tr>
-<tr><td>One routed model call</td><td class="n">60 µs</td><td class="n">115 µs</td><td class="n">26 µs</td></tr>
-<tr><td>A memory write</td><td class="n">0.47 ms</td><td class="n">63.5 ms</td><td class="n">23.8 ms</td></tr>
-<tr><td>Hybrid search, top 5 of 500</td><td class="n">47.1 ms</td><td class="n">337 ms</td><td class="n">8.9 ms</td></tr>
-<tr><td>Lead assignment, end to end</td><td class="n">0.51 s</td><td class="n">17.3 s</td><td class="n">3.1 s</td></tr>
+<tr><td>Durable steps, per superstep</td><td class="n">91.7 ms</td><td class="n">49.3 ms</td></tr>
+<tr><td>One routed model call</td><td class="n">115 µs</td><td class="n">26 µs</td></tr>
+<tr><td>A memory write</td><td class="n">63.5 ms</td><td class="n">23.8 ms</td></tr>
+<tr><td>Hybrid search, top 5 of 500</td><td class="n">337 ms</td><td class="n">8.9 ms</td></tr>
+<tr><td>Lead assignment, end to end</td><td class="n">17.3 s</td><td class="n">3.1 s</td></tr>
 </tbody>
 </table>
 </div>
 <div class="prose">
-<p>Where the work is computation, compiled Raven is fastest: a routed call in less than half Honeyguide's time, a search in a fifth. Interpreted Raven is two to seven times slower than Python there, the price of an edit that runs at once.</p>
-<p>Where the work is durable writes, Raven is slower, because every Raven write reaches the disk before it answers: a Magpie commit flushes its file and directory, about 13 ms here, and a superstep is three commits. Honeyguide's default SQLite mode does not flush on each commit; set to flush as Raven does, a superstep takes 22 ms, one transaction and one flush. Fewer commits per superstep and flushes shared among commits are the next work. The <a href="https://agncrow.github.io/raven/book/performance.html">performance chapter</a> has the workloads and the details.</p>
+<p>Where the work is computation, the compiled binary is many times faster: a routed call in 26 µs against 115 µs interpreted, a search over 500 documents in 8.9 ms against 337 ms. The interpreter is for working, where an edit runs at once; the binary is what you deploy.</p>
+<p>Where the work is durable writes, the disk sets the pace, because every Raven write reaches the disk before it answers: a Magpie commit flushes its file and directory, about 13 ms here, and a superstep is three commits. A power cut loses nothing Raven has answered for. Fewer commits per superstep and flushes shared among commits are the next work. The <a href="https://agncrow.github.io/raven/book/performance.html">performance chapter</a> has the workloads and the details.</p>
 </div>
 
 </section>
@@ -331,21 +330,16 @@ completed {"amount":40,"refunded":40}</code></pre>
 <div class="part" id="part4">
 <div class="part-num">Part 4</div>
 <h2>Status</h2>
-<p>What was carried over, what was not, and where Raven is today.</p>
+<p>Where Raven is today, and what it does not do yet.</p>
 </div>
 
-<section class="prose" id="honeyguide">
-<h3>What came over from Honeyguide</h3>
-<p>Everything in Honeyguide 0.1.2's feature list is in Raven, with two exceptions. Hedged requests, which send a second call when the first is slow and take whichever answers first, need concurrent effects that Crow does not have yet; Raven has per-model timeouts and fallback instead. pgvector and row-level security are Postgres features; Raven's vector search is exact and its access filters are part of every search. The <a href="https://agncrow.github.io/raven/book/honeyguide-in-raven.html">mapping</a> lists each part.</p>
-<p>The port also found bugs in the Crow compiler, each fixed in Crow with a test: a record field holding lists of functions from different groups, a loop handing on each of a record's functions, a package's own tests leaking into its example, and an empty map whose values meet a number.</p>
-</section>
 
 <section class="prose" id="limits">
 <h3>Current limits</h3>
 <ul class="plain">
 <li>One writing process per Magpie log; workers in other processes go through a door.</li>
 <li>Exact vector search only.</li>
-<li>No hedged requests (see above).</li>
+<li>No hedged requests, which send a second call when the first is slow and take whichever answers first: they need concurrent effects that Crow does not have yet, so each model has a timeout and a fallback instead.</li>
 <li>The Salesforce connector has been tested against a stand-in org, not a live one.</li>
 <li>An alpha: the packages' functions still change with Crow's releases.</li>
 </ul>
@@ -354,7 +348,7 @@ completed {"amount":40,"refunded":40}</code></pre>
 <section class="prose" id="availability">
 <h3>Availability</h3>
 <p>Raven is at <a href="https://github.com/agncrow/raven">github.com/agncrow/raven</a>, under the MIT or Apache 2.0 license. Its packages that keep state bring Magpie, which is source-available under the Business Source License 1.1. Crow is open source at <a href="https://github.com/agncrow/crow">github.com/agncrow/crow</a>.</p>
-<p>The Raven book has the packages' references, the mapping from Honeyguide and the measurements: <a href="https://agncrow.github.io/raven/book/">agncrow.github.io/raven/book</a>.</p>
+<p>The Raven book has the packages' references, how it is built and the measurements: <a href="https://agncrow.github.io/raven/book/">agncrow.github.io/raven/book</a>.</p>
 <div class="closing">
 <p>Raven's bet is that the machinery around a model that changes records (durability, governance, memory, routing and evaluation) is easier to trust when it is one program over one log, and easier to ship when that program runs the same interpreted and compiled.</p>
 </div>

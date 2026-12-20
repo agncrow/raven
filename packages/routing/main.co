@@ -1,5 +1,5 @@
---- `use routing`: a model gateway over a catalog you own — Honeyguide's
---- model routing, written in Crow. A request (JSON: the conversation in
+--- `use routing`: a model gateway over a catalog you own — written
+--- in Crow. A request (JSON: the conversation in
 --- llm's shape, the system prompt, the tools as schemas, the task, the
 --- tenant and what the answer needs) is routed in two moves: hard filters
 --- first (the tenant's rules, data residency, privacy, capabilities,

@@ -1,5 +1,5 @@
---- `raven`: the command line for a Raven deployment — what Honeyguide's
---- `honeyguide` command does that needs no workflow's code: it reads and
+--- `raven`: the command line for a Raven deployment — everything that
+--- needs no workflow's code: it reads and
 --- steers the journal, the action desk and memory, and it runs the
 --- evaluation gate on results. Starting runs and working them needs the
 --- graphs, so a program that registers them is its own worker

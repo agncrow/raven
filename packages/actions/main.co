@@ -1,5 +1,5 @@
---- `use actions`: governed writes to a system of record — Honeyguide's
---- safe actions, written in Crow on Magpie. An action names an object, the
+--- `use actions`: governed writes to a system of record — written
+--- in Crow on Magpie. An action names an object, the
 --- fields it may change, its risk and its business rules. A proposal of
 --- one is validated and previewed as an exact field-level change, then
 --- decided by policy (rules written as functions, or Open Policy Agent
@@ -433,7 +433,7 @@ fn _opa[url, f]
             return w2
     return 'deny'
 
---- the desk's Cedar policies asked as Honeyguide asks them: principal
+--- the desk's Cedar policies are asked with: principal
 --- `User::"<run or desk>"`, action `Action::"<action>"`, resource
 --- `Record::"<object>/<record>"`, and a context of `risk` (1 low to 3 high),
 --- `tenant`, `changed_fields`, `has_untrusted_text`, `trust`,

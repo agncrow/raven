@@ -1,6 +1,6 @@
 --- `use flow.schema`: a JSON Schema checker for what a workflow's state,
 --- an agent's typed answer and a tool's arguments must meet — the subset
---- Honeyguide's own checker reads: `type` (one or a list), `properties`,
+--- this checker reads: `type` (one or a list), `properties`,
 --- `required`, `additionalProperties` false, `enum`, `const`, `items`,
 --- `minItems`, `maxItems`, `minimum`, `maximum`, `minLength`, `maxLength`,
 --- `pattern` and `anyOf`. `errors[schema, value]` answers what is wrong,

@@ -1,5 +1,5 @@
---- Lead assignment: Raven's reference application, ported from
---- Honeyguide's. Inbound sales leads in a simulated CRM are qualified and
+--- Lead assignment: Raven's reference application, a whole program
+--- built from its packages. Inbound sales leads in a simulated CRM are qualified and
 --- given an owner, and every part of Raven is used once:
 ---
 ---     qualifier --(a constrained handoff)--> shortlist --> assigner --> assign --> wrap_up
@@ -208,7 +208,7 @@ fn script[]
 
 --- the catalog: qualification is routine and goes to the small model; the
 --- assignment must be right and goes to the large one (prices per million
---- tokens and qualities are made up, as Honeyguide's are)
+--- tokens and qualities are made up)
 fn catalog[]
     return '[{"id": "small", "provider": "scripted", "cost_in": 0.2, "cost_out": 0.8, "quality": 0.80, "can": ["tools", "json"]}, {"id": "large", "provider": "scripted", "cost_in": 4.0, "cost_out": 20.0, "quality": 0.93, "can": ["tools", "json"]}]'
 

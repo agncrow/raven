@@ -1,11 +1,10 @@
-# Honeyguide in Raven
+# How Raven is built
 
-Honeyguide is a Python framework for agent workflows that change business
-records: durable runs, governed writes, memory, model routing and evaluation.
-Raven carries all five areas over to Crow, on Magpie instead of Postgres or
-SQLite. This page says where each part of Honeyguide lives in Raven, what is
-the same, what is different and why, what is not carried over, and what the
-two cost to run.
+Raven is a framework for agent workflows that change business records:
+durable runs, governed writes, memory, model routing and evaluation, as
+Crow packages whose state lives in Magpie logs. This page says which
+package does what, where each one keeps its state, how the pieces work,
+and what Raven does not do yet.
 
 Every package here runs the same way interpreted (`crow run -i`) and compiled
 (`crow run`, `crow build`): each package's `example.co` prints the same lines
@@ -13,31 +12,27 @@ in both modes, and `./test.sh` checks it.
 
 ## The packages
 
-| Honeyguide | Raven | What it does |
-|---|---|---|
-| `honeyguide-core`, `honeyguide-runtime` | [`flow`](../packages/flow/REFERENCE.md) on [`journal`](../packages/journal/REFERENCE.md) | Graphs, typed state, durable runs, timers and signals, queues, versions, agents, traces and replay |
-| `honeyguide-actions` | [`actions`](../packages/actions/REFERENCE.md) | Actions, policy (rules, OPA, Cedar), approvals, guards, the ledger, the simulated CRM, a Salesforce connector |
-| `honeyguide-context` | [`context`](../packages/context/REFERENCE.md) | Memory: keyword and vector search, access filters, live lookups, a reranker, governed writes, erasure, summaries, playbooks |
-| `honeyguide-routing` | [`routing`](../packages/routing/REFERENCE.md) | The model gateway: catalog, filters, score, fallback, budgets, caches, cascades, the quality store |
-| `honeyguide-evals` | [`evals`](../packages/evals/REFERENCE.md) | Suites, checks, intervals, baseline and gate, recorded runs, judges, reviews, attacks, HTML pages |
-| the `honeyguide` command | [`cli/main.co`](../cli/main.co) | Runs, traces, signals, approvals, kill switches, reviews, erasure, the gate, reports |
-| `examples/lead-assignment` | [`examples/lead-assignment`](../examples/lead-assignment) | The reference application and its three evaluation suites |
-
-Raven's `llm` and `mcp` packages, which came before this port, are the
-providers `routing` reaches and the tools an agent can be given.
+| Package | What it does |
+|---|---|
+| [`flow`](../packages/flow/REFERENCE.md) on [`journal`](../packages/journal/REFERENCE.md) | Graphs, typed state, durable runs, timers and signals, queues, versions, agents, traces and replay |
+| [`actions`](../packages/actions/REFERENCE.md) | Actions, policy (rules, OPA, Cedar), approvals, guards, the ledger, the simulated CRM, a Salesforce connector |
+| [`context`](../packages/context/REFERENCE.md) | Memory: keyword and vector search, access filters, live lookups, a reranker, governed writes, erasure, summaries, playbooks |
+| [`routing`](../packages/routing/REFERENCE.md) | The model gateway: catalog, filters, score, fallback, budgets, caches, cascades, the quality store |
+| [`evals`](../packages/evals/REFERENCE.md) | Suites, checks, intervals, baseline and gate, recorded runs, judges, reviews, attacks, HTML pages |
+| [`llm`](../packages/llm/REFERENCE.md), [`mcp`](../packages/mcp/REFERENCE.md) | Model providers, the agent loop, and tools from Model Context Protocol servers |
+| [`cli/main.co`](../cli/main.co), the `raven` command | Runs, traces, signals, approvals, kill switches, reviews, erasure, the gate, reports |
+| [`examples/lead-assignment`](../examples/lead-assignment) | The reference application and its three evaluation suites |
 
 ## Where the state lives
 
-Honeyguide keeps its journal, memory, ledger and CRM in one Postgres or SQLite
-database. Raven keeps each in a Magpie log: an append-only directory of
+Raven keeps its journal, memory, ledger and CRM each in a Magpie log: an append-only directory of
 batch files with a sequencer, keyed reads, keyword postings and vectors.
 
 * **The journal.** One Magpie log per runtime (`journal`): a run's header at
   sequence 0 (its status, the worker that holds its lease, the lease's
   fencing token, when the lease runs out) and its entries after it. Every
   write is a `magpie.commit` checked against the header the writer last
-  saw, so a worker that lost its lease cannot write. This is what
-  Honeyguide's `SELECT … FOR UPDATE` and lease columns do.
+  saw, so a worker that lost its lease cannot write.
 * **Several processes.** A Magpie log has one writing process. Workers in
   other processes reach it through a Magpie door (HTTP); `tests/flow.py`
   and `tests/journal.py` run workers that way.
@@ -45,14 +40,13 @@ batch files with a sequencer, keyed reads, keyword postings and vectors.
   column; **the ledger**, **approvals** and **the simulated CRM** are logs
   keyed by their ids.
 
-What Postgres gave Honeyguide that Magpie does not: pgvector's approximate
-index and row-level security. Raven's vector search is exact (fine at the
-sizes the tests use, linear in the items), and its access filters are part
-of every search, as Honeyguide's are, without a second layer in the database.
+Vector search is exact: fine at the sizes the tests use, and linear in the
+items. Access filters are part of every search, not a second layer in the
+storage engine.
 
 ## Workflows and durable runs
 
-Everything in Honeyguide's list is in `flow`: typed state with reducers,
+`flow` has typed state with reducers,
 function nodes, agent nodes, subgraphs, edges, joins, routers, routing from
 inside a node (`goto`), fan-out (`fan_out`, `send`), typed handoffs, and the
 ready-made shapes (`sequential`, `parallel`, `fan_in`, `supervisor`).
@@ -63,7 +57,7 @@ from the journal on every later visit, in this worker or another. A call
 begun and never ended is made again, unless it was marked `once`, which
 escalates the run instead.
 
-`tests/flow.py` is Honeyguide's crash test across processes: worker A is
+`tests/flow.py` is a crash test across processes: worker A is
 killed by SIGKILL inside the second of three steps; worker B waits out A's
 lease, answers the first step from the journal, makes the second and third
 again, and completes the run. It passes interpreted and compiled.
@@ -123,13 +117,13 @@ is a conflict); every write stamps an external-ID field with the action's
 idempotency key, so a write whose answer was lost is found by a SOQL query
 instead of being made twice; the org's daily API use is kept from
 `Sforce-Limit-Info`. `tests/salesforce.py` runs it against a stand-in org in
-both modes. As with Honeyguide's, it has not been run against a live org.
+both modes. It has not been run against a live org yet.
 
 ## Memory and retrieval
 
 A search starts from who asks (tenant, groups, account, trust), filters
 inside the search, merges keyword and vector rankings by reciprocal rank,
-reranks (`rerank = 'coverage'`, Honeyguide's coverage reranker, or a function
+reranks (`rerank = 'coverage'`, a reranker that rewards covering the query, or a function
 of the candidates), removes repeated bodies, adds live lookups first (a CRM
 record as it stands now, its stranger-written fields hidden from trusted
 readers and scanned for planted instructions), adds matching playbooks, and
@@ -168,50 +162,25 @@ and be calibrated against people; a check can ask a person through a review
 queue; attacks plant instructions in what a run reads, with a model that
 obeys them. Results feed routing's quality store and render as HTML pages.
 
-The lead-assignment example has Honeyguide's three suites (`suite.co`):
+The lead-assignment example has three suites (`suite.co`):
 routing cases against `evals/baseline.json`, three recorded runs in
 `evals/traces/`, and six attacks with gullible models. Their output is in
 `expected/suite.txt`, and is the same in both modes.
 
-## Not carried over, and why
+## Not there yet
 
-* **Hedging slow calls.** Honeyguide sends a second request when the first
-  is slow and takes whichever answers first. Crow runs effects in order (a
-  `for` runs in parallel only when its body is pure), so a program cannot
-  wait on two requests at once. Raven has the per-model timeout and
-  fallback; hedging needs concurrent effects in the language.
-* **pgvector and row-level security** are Postgres features; see above.
-* **An HTTP API for runs, a Go gateway, comparison on live traffic, deletes
-  and multi-record writes** are not in Honeyguide 0.1.2 either.
-* **YAML suites.** Raven's suites are Crow values or JSON files.
-
-What Raven has that Honeyguide does not: tools from MCP servers (`mcp`), and
-one program that runs interpreted while you work and compiled when you
-ship.
-
-## Crow changes this port needed
-
-Porting Honeyguide found bugs in the Crow compiler; the four that blocked
-the port are fixed in Crow's main (8990df18), each with a test:
-
-* a record field that holds a list of functions, made with one group of
-  functions in one place and another group elsewhere, was refused;
-* a loop over a record's list of functions handing each item on did not
-  build compiled (E0308);
-* a package's own tests leaked into its example when the example imported
-  the package by name, so a test's helper was "undefined";
-* an empty map whose values were only compared with a number was a map of
-  text compiled, and did not build.
-
-Measuring found one in Magpie, fixed in Magpie 0.1.4: its vector search
-read a file group once per hit instead of once.
-
-Others were worked around and are listed in the port's notes: a program
-function named like an internal function of a package, inside that
-package's own directory; a name used both for a function and a top-level
-variable.
+* **Hedged requests.** Sending a second request when the first is slow
+  and taking whichever answers first needs a program to wait on two
+  requests at once. Crow runs effects in order (a `for` runs in parallel
+  only when its body is pure), so Raven has a timeout and a fallback per
+  model instead.
+* **Approximate vector search.** Search is exact; an approximate index
+  would matter past tens of thousands of items.
+* **An HTTP API for runs, comparison on live traffic, deletes and
+  multi-record writes.**
+* **YAML suites.** Suites are Crow values or JSON files.
 
 ## Performance
 
-See [docs/performance.md](performance.md): Honeyguide in Python against
-Raven interpreted and compiled, on the same machine and workloads.
+See [docs/performance.md](performance.md): Raven interpreted and compiled on
+the same machine and workloads.
